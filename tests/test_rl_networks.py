@@ -24,6 +24,7 @@ from kinetix.rl.networks import (
     NetworkConfig,
     PolicyLogits,
     PrivilegedCTDECritic,
+    _QueryCrossAttentionBlock,
     evaluate_actions,
     init_actor_carry,
     init_critic_carry,
@@ -299,3 +300,199 @@ def test_checkpoint_roundtrip(tmp_path: Path) -> None:
     restored_actor = load_actor_weights(actor_path, jax.tree.map(jnp.zeros_like, params.actor))
     for a, b in zip(jax.tree.leaves(params.actor), jax.tree.leaves(restored_actor), strict=True):
         assert jnp.array_equal(a, b)
+
+
+def test_all_entities_masked_finite_and_kxr_none_ids() -> None:
+    params = init_rl_params(jax.random.PRNGKey(31), COMPACT_CFG)
+    actor = EntityAttentionActor(config=COMPACT_CFG)
+    critic = PrivilegedCTDECritic(config=COMPACT_CFG)
+
+    env_cfg = default_config()
+    state = reset(jax.random.PRNGKey(32), make_element_masks_1v1(0x01, 0x04), config=env_cfg)
+    obs = build_actor_observation(state, env_cfg)
+    cstate = build_critic_state(state, env_cfg)
+
+    # Mask out all optional entities (fighters, projectiles, zones, pillars)
+    obs_empty = obs._replace(
+        fighter_mask=jnp.zeros_like(obs.fighter_mask),
+        projectile_mask=jnp.zeros_like(obs.projectile_mask),
+        zone_mask=jnp.zeros_like(obs.zone_mask),
+        pillar_mask=jnp.zeros_like(obs.pillar_mask),
+    )
+    cstate_empty = cstate._replace(
+        fighter_mask=jnp.zeros_like(cstate.fighter_mask),
+        projectile_mask=jnp.zeros_like(cstate.projectile_mask),
+        zone_mask=jnp.zeros_like(cstate.zone_mask),
+        pillar_mask=jnp.zeros_like(cstate.pillar_mask),
+    )
+
+    a_out = actor.apply(
+        params.actor,
+        obs_empty,
+        init_actor_carry((MAX_FIGHTERS,), COMPACT_CFG),
+        jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+    )
+    for leaf in jax.tree.leaves(a_out.logits):
+        assert leaf.dtype == jnp.float32
+        assert jnp.all(jnp.isfinite(leaf))
+    assert jnp.all(jnp.isfinite(a_out.carry))
+    assert jnp.all(jnp.isfinite(a_out.top4_attention_weights))
+
+    # Only global/shrine (id 68) is active among the 69 entity slots, so slots 1..3 must be 255 / 0.0
+    ids = np.asarray(a_out.top4_entity_ids)
+    weights = np.asarray(a_out.top4_attention_weights)
+    assert np.all((ids[:, 0] == KXR_ATTN_SHRINE_ID) | (ids[:, 0] == KXR_ATTN_NONE_ID))
+    assert np.all(ids[:, 1:] == KXR_ATTN_NONE_ID)
+    assert np.all(weights[:, 1:] == 0.0)
+
+    vals, c_carry = critic.apply(
+        params.critic,
+        cstate_empty,
+        init_critic_carry((), COMPACT_CFG),
+        jnp.bool_(False),
+    )
+    assert vals.dtype == jnp.float32
+    assert jnp.all(jnp.isfinite(vals))
+    assert jnp.all(jnp.isfinite(c_carry))
+
+    # Direct all-False memory_mask guard on _QueryCrossAttentionBlock
+    block = _QueryCrossAttentionBlock(
+        d_model=COMPACT_CFG.d_model,
+        num_heads=COMPACT_CFG.num_heads,
+        ffn_mult=COMPACT_CFG.ffn_mult,
+    )
+    q = jnp.ones((2, 1, COMPACT_CFG.d_model), dtype=jnp.float32)
+    m = jnp.ones((2, 8, COMPACT_CFG.d_model), dtype=jnp.float32)
+    all_false_mask = jnp.zeros((2, 8), dtype=jnp.bool_)
+    b_params = block.init(jax.random.PRNGKey(33), q, m, all_false_mask)
+    uq, aw = block.apply(b_params, q, m, all_false_mask)
+    assert uq.shape == (2, 1, COMPACT_CFG.d_model)
+    assert aw.shape == (2, COMPACT_CFG.num_heads, 1, 8)
+    assert jnp.all(jnp.isfinite(uq))
+    assert jnp.all(jnp.isfinite(aw))
+
+
+def test_forward_sequence_matches_scan_across_resets() -> None:
+    cfg = COMPACT_CFG
+    params = init_rl_params(jax.random.PRNGKey(41), cfg)
+    actor = EntityAttentionActor(config=cfg)
+    critic = PrivilegedCTDECritic(config=cfg)
+
+    env_cfg = default_config()
+    T, B = 6, 3
+    states = jax.vmap(
+        lambda k: reset(k, make_element_masks_1v1(0x03, 0x0C), config=env_cfg)
+    )(jax.random.split(jax.random.PRNGKey(42), T * B))
+    obs_flat = jax.vmap(build_actor_observation, in_axes=(0, None))(states, env_cfg)
+    cstate_flat = jax.vmap(build_critic_state, in_axes=(0, None))(states, env_cfg)
+    obs_seq = jax.tree.map(lambda x: x.reshape((T, B) + x.shape[1:]), obs_flat)
+    cstate_seq = jax.tree.map(lambda x: x.reshape((T, B) + x.shape[1:]), cstate_flat)
+
+    # Non-trivial reset patterns across time and batch
+    k_rst_a, k_rst_c, k_ca, k_cc = jax.random.split(jax.random.PRNGKey(43), 4)
+    rst_a = jax.random.bernoulli(k_rst_a, p=0.3, shape=(T, B, MAX_FIGHTERS))
+    rst_c = jax.random.bernoulli(k_rst_c, p=0.3, shape=(T, B))
+    init_ca = jax.random.normal(k_ca, (B, MAX_FIGHTERS, cfg.gru_hidden), dtype=jnp.float32)
+    init_cc = jax.random.normal(k_cc, (B, cfg.gru_hidden), dtype=jnp.float32)
+
+    # Verify parameter PyTree initialized via forward_sequence matches __call__
+    seq_actor_params = actor.init(jax.random.PRNGKey(41), obs_seq, init_ca, rst_a, method=EntityAttentionActor.forward_sequence)
+    assert jax.tree.structure(seq_actor_params) == jax.tree.structure(params.actor)
+
+    # Actor: scan(__call__) vs forward_sequence
+    def _scan_actor(c, xs):
+        o, r = xs
+        out = actor.apply(params.actor, o, c, r)
+        return out.carry, out
+
+    _, scan_a_out = jax.lax.scan(_scan_actor, init_ca, (obs_seq, rst_a))
+    seq_a_out = actor.apply(
+        params.actor, obs_seq, init_ca, rst_a, method=EntityAttentionActor.forward_sequence
+    )
+
+    for a, b in zip(jax.tree.leaves(scan_a_out.logits), jax.tree.leaves(seq_a_out.logits), strict=True):
+        assert jnp.max(jnp.abs(a - b)) < 1e-5
+    assert jnp.max(jnp.abs(scan_a_out.carry - seq_a_out.carry)) < 1e-5
+    assert jnp.array_equal(scan_a_out.top4_entity_ids, seq_a_out.top4_entity_ids)
+    assert jnp.max(jnp.abs(scan_a_out.top4_attention_weights - seq_a_out.top4_attention_weights)) < 1e-5
+
+    # Critic: scan(__call__) vs forward_sequence
+    def _scan_critic(c, xs):
+        cs, r = xs
+        v, nc = critic.apply(params.critic, cs, c, r)
+        return nc, (v, nc)
+
+    _, (scan_v, scan_c_carry) = jax.lax.scan(_scan_critic, init_cc, (cstate_seq, rst_c))
+    seq_v, seq_c_carry = critic.apply(
+        params.critic, cstate_seq, init_cc, rst_c, method=PrivilegedCTDECritic.forward_sequence
+    )
+    assert jnp.max(jnp.abs(scan_v - seq_v)) < 1e-5
+    assert jnp.max(jnp.abs(scan_c_carry - seq_c_carry)) < 1e-5
+
+
+@pytest.mark.parametrize("compute_dtype", ["float32", "bfloat16", "float16"])
+def test_compute_dtype_fp32_outputs_and_finite_grads(compute_dtype: str) -> None:
+    cfg = NetworkConfig(
+        d_model=32,
+        num_heads=4,
+        num_attn_layers=2,
+        gru_hidden=48,
+        ffn_mult=2,
+        compute_dtype=compute_dtype,
+    )
+    params = init_rl_params(jax.random.PRNGKey(51), cfg)
+    for leaf in jax.tree.leaves(params):
+        assert leaf.dtype == jnp.float32
+
+    actor = EntityAttentionActor(config=cfg)
+    critic = PrivilegedCTDECritic(config=cfg)
+
+    env_cfg = default_config()
+    state = reset(jax.random.PRNGKey(52), make_element_masks_1v1(0x05, 0x0A), config=env_cfg)
+    obs = build_actor_observation(state, env_cfg)
+    cstate = build_critic_state(state, env_cfg)
+    amask = get_action_mask(state)
+
+    a_out = actor.apply(
+        params.actor,
+        obs,
+        init_actor_carry((MAX_FIGHTERS,), cfg),
+        jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+    )
+    for leaf in jax.tree.leaves(a_out.logits):
+        assert leaf.dtype == jnp.float32
+        assert jnp.all(jnp.isfinite(leaf))
+    assert a_out.carry.dtype == jnp.float32
+    assert a_out.top4_attention_weights.dtype == jnp.float32
+    assert jnp.all(jnp.isfinite(a_out.carry))
+    assert jnp.all(jnp.isfinite(a_out.top4_attention_weights))
+
+    action, _, _ = sample_action(jax.random.PRNGKey(53), a_out.logits, amask)
+
+    def loss_fn(p):
+        ao = actor.apply(
+            p.actor,
+            obs,
+            init_actor_carry((MAX_FIGHTERS,), cfg),
+            jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+        )
+        lp, ent = evaluate_actions(ao.logits, amask, action)
+        vals, c_carry = critic.apply(
+            p.critic, cstate, init_critic_carry((), cfg), jnp.bool_(False)
+        )
+        assert vals.dtype == jnp.float32
+        assert c_carry.dtype == jnp.float32
+        return -jnp.mean(lp) - 0.01 * jnp.mean(ent) + jnp.mean((vals - 0.5) ** 2)
+
+    loss_val, grads = jax.value_and_grad(loss_fn)(params)
+    assert loss_val.dtype == jnp.float32
+    assert jnp.isfinite(loss_val)
+    for leaf in jax.tree.leaves(grads):
+        assert leaf.dtype == jnp.float32
+        assert jnp.all(jnp.isfinite(leaf))
+
+
+def test_invalid_compute_dtype_rejected() -> None:
+    bad_cfg = NetworkConfig(compute_dtype="float64")
+    with pytest.raises(ValueError, match="Unsupported compute_dtype"):
+        init_rl_params(jax.random.PRNGKey(61), bad_cfg)

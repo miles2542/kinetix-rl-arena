@@ -28,16 +28,32 @@ MASK_FILL_VALUE: float = -1e9
 KXR_ATTN_NONE_ID: int = 255
 KXR_ATTN_SHRINE_ID: int = 68  # 0..3 fighters, 4..35 proj, 36..51 zones, 52..67 pillars, 68 shrine
 
+_COMPUTE_DTYPES: dict[str, jnp.dtype] = {
+    "float32": jnp.float32,
+    "bfloat16": jnp.bfloat16,
+    "float16": jnp.float16,
+}
+
+
+def _resolve_compute_dtype(name: str) -> jnp.dtype:
+    """Resolve a compute dtype name to a JAX dtype, rejecting unsupported values."""
+    if name not in _COMPUTE_DTYPES:
+        raise ValueError(
+            f"Unsupported compute_dtype {name!r}; expected one of {tuple(_COMPUTE_DTYPES)}"
+        )
+    return _COMPUTE_DTYPES[name]
+
 
 @dataclass(frozen=True)
 class NetworkConfig:
-    """Architecture widths for Actor and Privileged CTDE Critic."""
+    """Architecture widths and compute precision for Actor and Privileged CTDE Critic."""
 
     d_model: int = 128
     num_heads: int = 4
     num_attn_layers: int = 2
     gru_hidden: int = 192
     ffn_mult: int = 2
+    compute_dtype: str = "float32"
 
 
 class RLParams(NamedTuple):
@@ -73,78 +89,99 @@ class _EntityMLP(nn.Module):
     """Two-layer type-specific entity encoder."""
 
     d_model: int
+    compute_dtype: jnp.dtype = jnp.float32
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        x = x.astype(jnp.float32)
         h = nn.Dense(
             self.d_model,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(math.sqrt(2.0)),
-        )(x)
+        )(x.astype(self.compute_dtype)).astype(jnp.float32)
         h = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32)(h)
         h = nn.silu(h)
         h = nn.Dense(
             self.d_model,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(1.0),
-        )(h)
+        )(h.astype(self.compute_dtype)).astype(jnp.float32)
         return nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32)(h)
 
 
-class _MaskedSelfAttentionBlock(nn.Module):
-    """Pre-LN Multi-Head Self-Attention block with -1e9 key masking and weight export."""
+class _QueryCrossAttentionBlock(nn.Module):
+    """Pre-LN Query Cross-Attention block with -1e9 key masking and FP32 attention math."""
 
     d_model: int
     num_heads: int
     ffn_mult: int = 2
+    compute_dtype: jnp.dtype = jnp.float32
 
     @nn.compact
     def __call__(
         self,
-        tokens: jnp.ndarray,
-        token_mask: jnp.ndarray,
+        query: jnp.ndarray,
+        memory: jnp.ndarray,
+        memory_mask: jnp.ndarray,
     ) -> tuple[jnp.ndarray, jnp.ndarray]:
-        """Apply masked self-attention and FFN.
+        """Apply masked cross-attention from query to memory and FFN on query only.
 
         Args:
-            tokens: float32[..., L, d_model]
-            token_mask: bool[..., L] (token 0 is guaranteed True so softmax never sees all-False)
+            query: float32[..., 1, d_model]
+            memory: float32[..., L, d_model]
+            memory_mask: bool[..., L] (index 0 is always valid anchor)
         Returns:
-            updated_tokens: float32[..., L, d_model]
-            attn_weights: float32[..., num_heads, L, L]
+            updated_query: float32[..., 1, d_model]
+            attn_weights: float32[..., num_heads, 1, L]
         """
         assert self.d_model % self.num_heads == 0, "d_model must be divisible by num_heads"
         head_dim = self.d_model // self.num_heads
 
-        h = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32)(tokens)
-        qkv = nn.Dense(
-            3 * self.d_model,
+        q_in = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="query_ln")(query)
+        m_in = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="memory_ln")(memory)
+
+        q = nn.Dense(
+            self.d_model,
             use_bias=False,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(1.0),
-        )(h)
-        q, k, v = jnp.split(qkv, 3, axis=-1)
+            name="q_proj",
+        )(q_in.astype(self.compute_dtype)).astype(jnp.float32)
+        k = nn.Dense(
+            self.d_model,
+            use_bias=False,
+            dtype=self.compute_dtype,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(1.0),
+            name="k_proj",
+        )(m_in.astype(self.compute_dtype)).astype(jnp.float32)
+        v = nn.Dense(
+            self.d_model,
+            use_bias=False,
+            dtype=self.compute_dtype,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(1.0),
+            name="v_proj",
+        )(m_in.astype(self.compute_dtype)).astype(jnp.float32)
 
-        # Reshape (..., L, num_heads, head_dim) -> (..., num_heads, L, head_dim)
-        batch_shape = tokens.shape[:-2]
-        seq_len = tokens.shape[-2]
-        q = jnp.swapaxes(q.reshape(*batch_shape, seq_len, self.num_heads, head_dim), -3, -2)
-        k = jnp.swapaxes(k.reshape(*batch_shape, seq_len, self.num_heads, head_dim), -3, -2)
-        v = jnp.swapaxes(v.reshape(*batch_shape, seq_len, self.num_heads, head_dim), -3, -2)
+        batch_shape = query.shape[:-2]
+        mem_len = memory.shape[-2]
+        q = jnp.swapaxes(q.reshape(*batch_shape, 1, self.num_heads, head_dim), -3, -2)
+        k = jnp.swapaxes(k.reshape(*batch_shape, mem_len, self.num_heads, head_dim), -3, -2)
+        v = jnp.swapaxes(v.reshape(*batch_shape, mem_len, self.num_heads, head_dim), -3, -2)
 
+        # Attention dot-product, scaling, -1e9 masking, and softmax strictly in FP32
         scale = jnp.float32(1.0 / math.sqrt(float(head_dim)))
         scores = jnp.einsum("...hqd,...hkd->...hqk", q, k) * scale
 
         # Mask inactive key tokens with -1e9; guard against degenerate all-False rows
-        any_valid = jnp.any(token_mask, axis=-1, keepdims=True)
+        any_valid = jnp.any(memory_mask, axis=-1, keepdims=True)
         safe_mask = jnp.where(
             any_valid,
-            token_mask,
-            jnp.eye(1, seq_len, dtype=jnp.bool_),
+            memory_mask,
+            jnp.eye(1, mem_len, dtype=jnp.bool_),
         )
         key_mask = safe_mask[..., None, None, :]  # (..., 1, 1, L)
         masked_scores = jnp.where(key_mask, scores, jnp.float32(MASK_FILL_VALUE))
@@ -152,32 +189,33 @@ class _MaskedSelfAttentionBlock(nn.Module):
         attn_weights = jnp.where(key_mask, attn_weights, jnp.float32(0.0))
 
         attn_out = jnp.einsum("...hqk,...hkd->...hqd", attn_weights, v)
-        attn_out = jnp.swapaxes(attn_out, -3, -2).reshape(*batch_shape, seq_len, self.d_model)
+        attn_out = jnp.swapaxes(attn_out, -3, -2).reshape(*batch_shape, 1, self.d_model)
         attn_out = nn.Dense(
             self.d_model,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(1.0),
-        )(attn_out)
+            name="out_proj",
+        )(attn_out.astype(self.compute_dtype)).astype(jnp.float32)
 
-        x = tokens + attn_out
-        ff_in = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32)(x)
+        x = query.astype(jnp.float32) + attn_out
+        ff_in = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="ffn_ln")(x)
         ff = nn.Dense(
             self.d_model * self.ffn_mult,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(math.sqrt(2.0)),
-        )(ff_in)
+            name="ffn_in",
+        )(ff_in.astype(self.compute_dtype)).astype(jnp.float32)
         ff = nn.silu(ff)
         ff = nn.Dense(
             self.d_model,
-            dtype=jnp.float32,
+            dtype=self.compute_dtype,
             param_dtype=jnp.float32,
             kernel_init=_ortho(1.0),
-        )(ff)
-        x = x + ff
-        x = jnp.where(token_mask[..., None], x, jnp.float32(0.0))
-        return x, attn_weights
+            name="ffn_out",
+        )(ff.astype(self.compute_dtype)).astype(jnp.float32)
+        return (x + ff).astype(jnp.float32), attn_weights.astype(jnp.float32)
 
 
 class EntityAttentionActor(nn.Module):
@@ -185,41 +223,94 @@ class EntityAttentionActor(nn.Module):
 
     config: NetworkConfig = NetworkConfig()
 
-    @nn.compact
-    def __call__(
-        self,
-        obs: ActorObservation,
-        carry: jnp.ndarray,
-        reset_mask: jnp.ndarray,
-    ) -> ActorOutput:
-        """Forward pass for one tick over arbitrary leading batch dimensions (*B,).
-
-        Args:
-            obs: ActorObservation whose leaves have leading shape (*B, ...).
-            carry: GRU hidden state float32[*B, gru_hidden].
-            reset_mask: bool[*B] (True zeroes carry prior to GRU step).
-        """
+    def setup(self) -> None:
         cfg = self.config
-        batch_shape = obs.self_features.shape[:-1]
+        cdtype = _resolve_compute_dtype(cfg.compute_dtype)
 
-        type_emb = self.param(
+        self.type_emb = self.param(
             "entity_type_emb",
             nn.initializers.normal(stddev=0.02),
             (6, cfg.d_model),
             jnp.float32,
         )
+        self.self_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="self_enc")
+        self.fighter_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="fighter_enc")
+        self.proj_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="proj_enc")
+        self.zone_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="zone_enc")
+        self.pillar_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="pillar_enc")
+        self.global_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="global_enc")
 
-        # Separate type-specific encoders for each entity class
-        self_tok = _EntityMLP(cfg.d_model, name="self_enc")(obs.self_features)[..., None, :] + type_emb[0]
-        fighter_toks = _EntityMLP(cfg.d_model, name="fighter_enc")(obs.fighter_tokens) + type_emb[1]
-        proj_toks = _EntityMLP(cfg.d_model, name="proj_enc")(obs.projectile_tokens) + type_emb[2]
-        zone_toks = _EntityMLP(cfg.d_model, name="zone_enc")(obs.zone_tokens) + type_emb[3]
-        pillar_toks = _EntityMLP(cfg.d_model, name="pillar_enc")(obs.pillar_tokens) + type_emb[4]
-        global_tok = _EntityMLP(cfg.d_model, name="global_enc")(obs.global_features)[..., None, :] + type_emb[5]
+        self.attn_layers = [
+            _QueryCrossAttentionBlock(
+                d_model=cfg.d_model,
+                num_heads=cfg.num_heads,
+                ffn_mult=cfg.ffn_mult,
+                compute_dtype=cdtype,
+                name=f"attn_layer_{layer_idx}",
+            )
+            for layer_idx in range(cfg.num_attn_layers)
+        ]
+        self.self_readout_ln = nn.LayerNorm(
+            dtype=jnp.float32, param_dtype=jnp.float32, name="self_readout_ln"
+        )
+        self.actor_gru = nn.GRUCell(
+            features=cfg.gru_hidden,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            name="actor_gru",
+        )
+        self.policy_trunk = nn.Dense(
+            cfg.d_model,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(math.sqrt(2.0)),
+            name="policy_trunk",
+        )
+        self.head_move = nn.Dense(
+            NUM_MOVE,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(0.01),
+            name="head_move",
+        )
+        self.head_aim = nn.Dense(
+            NUM_AIM,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(0.01),
+            name="head_aim",
+        )
+        self.head_verb = nn.Dense(
+            NUM_VERBS,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(0.01),
+            name="head_verb",
+        )
+        self.head_range_tier = nn.Dense(
+            NUM_RANGE_TIERS,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(0.01),
+            name="head_range_tier",
+        )
+
+    def _encode(
+        self,
+        obs: ActorObservation,
+    ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+        batch_shape = obs.self_features.shape[:-1]
+
+        self_tok = self.self_enc(obs.self_features)[..., None, :] + self.type_emb[0]
+        fighter_toks = self.fighter_enc(obs.fighter_tokens) + self.type_emb[1]
+        proj_toks = self.proj_enc(obs.projectile_tokens) + self.type_emb[2]
+        zone_toks = self.zone_enc(obs.zone_tokens) + self.type_emb[3]
+        pillar_toks = self.pillar_enc(obs.pillar_tokens) + self.type_emb[4]
+        global_tok = self.global_enc(obs.global_features)[..., None, :] + self.type_emb[5]
 
         # Entity token order matches KXR1 telemetry IDs:
         #   0..3 fighters, 4..35 projectiles, 36..51 zones, 52..67 pillars, 68 shrine/global
-        tokens = jnp.concatenate(
+        memory = jnp.concatenate(
             [self_tok, fighter_toks, proj_toks, zone_toks, pillar_toks, global_tok],
             axis=-2,
         )  # (*B, 70, d_model)
@@ -238,16 +329,12 @@ class EntityAttentionActor(nn.Module):
         full_mask = jnp.concatenate([ones, entity_mask], axis=-1)  # (*B, 70)
 
         # Zero inactive tokens before attention
-        tokens = jnp.where(full_mask[..., None], tokens, jnp.float32(0.0))
+        memory = jnp.where(full_mask[..., None], memory, jnp.float32(0.0))
 
+        query = self_tok  # (*B, 1, d_model)
         last_attn = None
-        for layer_idx in range(cfg.num_attn_layers):
-            tokens, last_attn = _MaskedSelfAttentionBlock(
-                d_model=cfg.d_model,
-                num_heads=cfg.num_heads,
-                ffn_mult=cfg.ffn_mult,
-                name=f"attn_layer_{layer_idx}",
-            )(tokens, full_mask)
+        for attn_layer in self.attn_layers:
+            query, last_attn = attn_layer(query, memory, full_mask)
 
         assert last_attn is not None
         # Zero-cost KXR1 attention telemetry: mean over heads from self query (idx 0) to entities (idx 1..69)
@@ -263,68 +350,81 @@ class EntityAttentionActor(nn.Module):
             top4_valid, top4_w.astype(jnp.float32), jnp.float32(0.0)
         )
 
-        # Self readout + GRU with clean done reset
-        self_ctx = nn.LayerNorm(dtype=jnp.float32, param_dtype=jnp.float32, name="self_readout_ln")(
-            tokens[..., 0, :] + self_tok[..., 0, :]
-        )
+        self_ctx = self.self_readout_ln(query[..., 0, :] + self_tok[..., 0, :])
+        return self_ctx, top4_entity_ids, top4_attention_weights
+
+    def _step_gru_and_heads(
+        self,
+        self_ctx: jnp.ndarray,
+        carry: jnp.ndarray,
+        reset_mask: jnp.ndarray,
+    ) -> tuple[PolicyLogits, jnp.ndarray]:
         clean_carry = jnp.where(
             reset_mask[..., None],
             jnp.zeros_like(carry, dtype=jnp.float32),
             carry.astype(jnp.float32),
         )
-        new_carry, gru_out = nn.GRUCell(
-            features=cfg.gru_hidden,
-            dtype=jnp.float32,
-            param_dtype=jnp.float32,
-            name="actor_gru",
-        )(clean_carry, self_ctx)
+        new_carry, gru_out = self.actor_gru(clean_carry, self_ctx)
 
         # Factorized Policy Heads (strictly FP32)
-        policy_h = nn.silu(
-            nn.Dense(
-                cfg.d_model,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(math.sqrt(2.0)),
-                name="policy_trunk",
-            )(gru_out)
-        )
+        policy_h = nn.silu(self.policy_trunk(gru_out))
         logits = PolicyLogits(
-            move=nn.Dense(
-                NUM_MOVE,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(0.01),
-                name="head_move",
-            )(policy_h),
-            aim=nn.Dense(
-                NUM_AIM,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(0.01),
-                name="head_aim",
-            )(policy_h),
-            verb=nn.Dense(
-                NUM_VERBS,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(0.01),
-                name="head_verb",
-            )(policy_h),
-            range_tier=nn.Dense(
-                NUM_RANGE_TIERS,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(0.01),
-                name="head_range_tier",
-            )(policy_h),
+            move=self.head_move(policy_h),
+            aim=self.head_aim(policy_h),
+            verb=self.head_verb(policy_h),
+            range_tier=self.head_range_tier(policy_h),
         )
+        return logits, new_carry.astype(jnp.float32)
 
+    def __call__(
+        self,
+        obs: ActorObservation,
+        carry: jnp.ndarray,
+        reset_mask: jnp.ndarray,
+    ) -> ActorOutput:
+        """Forward pass for one tick over arbitrary leading batch dimensions (*B,).
+
+        Args:
+            obs: ActorObservation whose leaves have leading shape (*B, ...).
+            carry: GRU hidden state float32[*B, gru_hidden].
+            reset_mask: bool[*B] (True zeroes carry prior to GRU step).
+        """
+        self_ctx, top4_entity_ids, top4_attention_weights = self._encode(obs)
+        logits, new_carry = self._step_gru_and_heads(self_ctx, carry, reset_mask)
         return ActorOutput(
             logits=logits,
-            carry=new_carry.astype(jnp.float32),
+            carry=new_carry,
             top4_entity_ids=top4_entity_ids,
             top4_attention_weights=top4_attention_weights,
+        )
+
+    def forward_sequence(
+        self,
+        obs_seq: ActorObservation,
+        init_carry: jnp.ndarray,
+        reset_mask_seq: jnp.ndarray,
+    ) -> ActorOutput:
+        """Encode full (T, *B) sequence in one batched pass, then scan only the GRU + heads."""
+        self_ctx_seq, top4_ids_seq, top4_w_seq = self._encode(obs_seq)
+
+        def _scan_step(
+            carry: jnp.ndarray,
+            xs: tuple[jnp.ndarray, jnp.ndarray],
+        ) -> tuple[jnp.ndarray, tuple[PolicyLogits, jnp.ndarray]]:
+            emb_t, rst_t = xs
+            logits_t, next_carry = self._step_gru_and_heads(emb_t, carry, rst_t)
+            return next_carry, (logits_t, next_carry)
+
+        _, (logits_seq, carry_seq) = jax.lax.scan(
+            _scan_step,
+            init_carry.astype(jnp.float32),
+            (self_ctx_seq, reset_mask_seq),
+        )
+        return ActorOutput(
+            logits=logits_seq,
+            carry=carry_seq,
+            top4_entity_ids=top4_ids_seq,
+            top4_attention_weights=top4_w_seq,
         )
 
 
@@ -333,46 +433,66 @@ class PrivilegedCTDECritic(nn.Module):
 
     config: NetworkConfig = NetworkConfig()
 
-    @nn.compact
-    def __call__(
-        self,
-        critic_state: CriticState,
-        carry: jnp.ndarray,
-        reset_mask: jnp.ndarray,
-    ) -> tuple[jnp.ndarray, jnp.ndarray]:
-        """Forward pass for one tick over arbitrary leading batch dimensions (*B,).
-
-        Returns:
-            values: float32[*B, 2] (value for Team 0 and Team 1)
-            new_carry: float32[*B, gru_hidden]
-        """
+    def setup(self) -> None:
         cfg = self.config
-        batch_shape = critic_state.global_features.shape[:-1]
+        cdtype = _resolve_compute_dtype(cfg.compute_dtype)
 
-        type_emb = self.param(
+        self.type_emb = self.param(
             "critic_type_emb",
             nn.initializers.normal(stddev=0.02),
             (5, cfg.d_model),
             jnp.float32,
         )
+        self.critic_global_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="critic_global_enc")
+        self.critic_fighter_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="critic_fighter_enc")
+        self.critic_proj_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="critic_proj_enc")
+        self.critic_zone_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="critic_zone_enc")
+        self.critic_pillar_enc = _EntityMLP(cfg.d_model, compute_dtype=cdtype, name="critic_pillar_enc")
 
-        global_tok = _EntityMLP(cfg.d_model, name="critic_global_enc")(
-            critic_state.global_features
-        )[..., None, :] + type_emb[0]
-        fighter_toks = _EntityMLP(cfg.d_model, name="critic_fighter_enc")(
-            critic_state.fighter_tokens
-        ) + type_emb[1]
-        proj_toks = _EntityMLP(cfg.d_model, name="critic_proj_enc")(
-            critic_state.projectile_tokens
-        ) + type_emb[2]
-        zone_toks = _EntityMLP(cfg.d_model, name="critic_zone_enc")(
-            critic_state.zone_tokens
-        ) + type_emb[3]
-        pillar_toks = _EntityMLP(cfg.d_model, name="critic_pillar_enc")(
-            critic_state.pillar_tokens
-        ) + type_emb[4]
+        self.attn_layers = [
+            _QueryCrossAttentionBlock(
+                d_model=cfg.d_model,
+                num_heads=cfg.num_heads,
+                ffn_mult=cfg.ffn_mult,
+                compute_dtype=cdtype,
+                name=f"critic_attn_layer_{layer_idx}",
+            )
+            for layer_idx in range(cfg.num_attn_layers)
+        ]
+        self.critic_readout_ln = nn.LayerNorm(
+            dtype=jnp.float32, param_dtype=jnp.float32, name="critic_readout_ln"
+        )
+        self.critic_gru = nn.GRUCell(
+            features=cfg.gru_hidden,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            name="critic_gru",
+        )
+        self.value_trunk = nn.Dense(
+            cfg.d_model,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(math.sqrt(2.0)),
+            name="value_trunk",
+        )
+        self.value_head = nn.Dense(
+            2,
+            dtype=jnp.float32,
+            param_dtype=jnp.float32,
+            kernel_init=_ortho(1.0),
+            name="value_head",
+        )
 
-        tokens = jnp.concatenate(
+    def _encode(self, critic_state: CriticState) -> jnp.ndarray:
+        batch_shape = critic_state.global_features.shape[:-1]
+
+        global_tok = self.critic_global_enc(critic_state.global_features)[..., None, :] + self.type_emb[0]
+        fighter_toks = self.critic_fighter_enc(critic_state.fighter_tokens) + self.type_emb[1]
+        proj_toks = self.critic_proj_enc(critic_state.projectile_tokens) + self.type_emb[2]
+        zone_toks = self.critic_zone_enc(critic_state.zone_tokens) + self.type_emb[3]
+        pillar_toks = self.critic_pillar_enc(critic_state.pillar_tokens) + self.type_emb[4]
+
+        memory = jnp.concatenate(
             [global_tok, fighter_toks, proj_toks, zone_toks, pillar_toks],
             axis=-2,
         )  # (*B, 69, d_model)
@@ -389,50 +509,68 @@ class PrivilegedCTDECritic(nn.Module):
             axis=-1,
         )  # (*B, 69)
 
-        tokens = jnp.where(full_mask[..., None], tokens, jnp.float32(0.0))
+        memory = jnp.where(full_mask[..., None], memory, jnp.float32(0.0))
 
-        for layer_idx in range(cfg.num_attn_layers):
-            tokens, _ = _MaskedSelfAttentionBlock(
-                d_model=cfg.d_model,
-                num_heads=cfg.num_heads,
-                ffn_mult=cfg.ffn_mult,
-                name=f"critic_attn_layer_{layer_idx}",
-            )(tokens, full_mask)
+        query = global_tok  # (*B, 1, d_model)
+        for attn_layer in self.attn_layers:
+            query, _ = attn_layer(query, memory, full_mask)
 
-        global_ctx = nn.LayerNorm(
-            dtype=jnp.float32, param_dtype=jnp.float32, name="critic_readout_ln"
-        )(tokens[..., 0, :] + global_tok[..., 0, :])
+        return self.critic_readout_ln(query[..., 0, :] + global_tok[..., 0, :])
 
+    def _step_gru_and_value(
+        self,
+        global_ctx: jnp.ndarray,
+        carry: jnp.ndarray,
+        reset_mask: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
         clean_carry = jnp.where(
             reset_mask[..., None],
             jnp.zeros_like(carry, dtype=jnp.float32),
             carry.astype(jnp.float32),
         )
-        new_carry, gru_out = nn.GRUCell(
-            features=cfg.gru_hidden,
-            dtype=jnp.float32,
-            param_dtype=jnp.float32,
-            name="critic_gru",
-        )(clean_carry, global_ctx)
-
-        vh = nn.silu(
-            nn.Dense(
-                cfg.d_model,
-                dtype=jnp.float32,
-                param_dtype=jnp.float32,
-                kernel_init=_ortho(math.sqrt(2.0)),
-                name="value_trunk",
-            )(gru_out)
-        )
-        values = nn.Dense(
-            2,
-            dtype=jnp.float32,
-            param_dtype=jnp.float32,
-            kernel_init=_ortho(1.0),
-            name="value_head",
-        )(vh).astype(jnp.float32)
-
+        new_carry, gru_out = self.critic_gru(clean_carry, global_ctx)
+        vh = nn.silu(self.value_trunk(gru_out))
+        values = self.value_head(vh).astype(jnp.float32)
         return values, new_carry.astype(jnp.float32)
+
+    def __call__(
+        self,
+        critic_state: CriticState,
+        carry: jnp.ndarray,
+        reset_mask: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """Forward pass for one tick over arbitrary leading batch dimensions (*B,).
+
+        Returns:
+            values: float32[*B, 2] (value for Team 0 and Team 1)
+            new_carry: float32[*B, gru_hidden]
+        """
+        global_ctx = self._encode(critic_state)
+        return self._step_gru_and_value(global_ctx, carry, reset_mask)
+
+    def forward_sequence(
+        self,
+        critic_seq: CriticState,
+        init_carry: jnp.ndarray,
+        reset_mask_seq: jnp.ndarray,
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        """Encode full (T, *B) sequence in one batched pass, then scan only the GRU + value head."""
+        global_ctx_seq = self._encode(critic_seq)
+
+        def _scan_step(
+            carry: jnp.ndarray,
+            xs: tuple[jnp.ndarray, jnp.ndarray],
+        ) -> tuple[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]]:
+            emb_t, rst_t = xs
+            values_t, next_carry = self._step_gru_and_value(emb_t, carry, rst_t)
+            return next_carry, (values_t, next_carry)
+
+        _, (values_seq, carry_seq) = jax.lax.scan(
+            _scan_step,
+            init_carry.astype(jnp.float32),
+            (global_ctx_seq, reset_mask_seq),
+        )
+        return values_seq, carry_seq
 
 
 def mask_logits(logits: jnp.ndarray, mask: jnp.ndarray) -> jnp.ndarray:
