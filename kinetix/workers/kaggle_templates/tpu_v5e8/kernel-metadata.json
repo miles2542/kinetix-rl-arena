@@ -1,0 +1,15 @@
+{
+  "id": "miles2542/kinetix-tpu-v5e8-worker",
+  "title": "kinetix-tpu-v5e8-worker",
+  "code_file": "run_tpu_worker.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "false",
+  "enable_tpu": "true",
+  "enable_internet": "true",
+  "machine_shape": "TpuV5E8",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}

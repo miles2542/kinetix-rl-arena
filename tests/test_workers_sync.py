@@ -1,0 +1,467 @@
+"""Offline unit and concurrency tests for workers, HF CAS sync, Kaggle templates, and Colab launcher."""
+
+from __future__ import annotations
+
+import ast
+import concurrent.futures
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from kinetix.workers.hf_sync import (
+    CASConflictError,
+    FileCommitOp,
+    HfHubBackend,
+    InMemoryHubBackend,
+    LeagueRegistryClient,
+)
+from kinetix.workers.train_worker import compute_deadline, parse_args
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts import colab_run  # noqa: E402
+
+REPO_ID = "miles2542/kinetix-rl-arena-artifacts"
+
+
+class TestLeagueRegistryCAS:
+    def test_single_update_snapshot_and_eval_report(self) -> None:
+        backend = InMemoryHubBackend()
+        client = LeagueRegistryClient(REPO_ID, backend=backend)
+
+        reg0, tip0 = client.load_registry()
+        assert reg0["version"] == 1
+        assert reg0["generation"] == 0
+        assert reg0["snapshots"] == {}
+
+        reg1 = client.register_snapshot(
+            "joint_gen1",
+            {"mode": "joint", "win_rate": 0.55},
+            is_anchor=True,
+        )
+        assert reg1["generation"] == 1
+        assert "joint_gen1" in reg1["snapshots"]
+        assert "joint_gen1" in reg1["active_anchors"]
+        assert reg1["active_exploiters"] == []
+
+        reg2 = client.record_eval_report({"generation": 1, "mean_win_rate": 0.54})
+        assert len(reg2["eval_history"]) == 1
+        assert reg2["eval_history"][0]["mean_win_rate"] == 0.54
+
+        tip_after = backend.get_tip_sha(REPO_ID)
+        assert tip_after != tip0
+
+    def test_stale_parent_commit_raises_cas_conflict(self) -> None:
+        backend = InMemoryHubBackend()
+        tip0 = backend.get_tip_sha(REPO_ID)
+        tip1 = backend.commit_files(
+            REPO_ID,
+            [FileCommitOp(path_in_repo="a.txt", content=b"one")],
+            commit_message="first",
+            parent_commit=tip0,
+        )
+        assert tip1 != tip0
+        with pytest.raises(CASConflictError):
+            backend.commit_files(
+                REPO_ID,
+                [FileCommitOp(path_in_repo="b.txt", content=b"two")],
+                commit_message="stale",
+                parent_commit=tip0,
+            )
+
+    def test_cas_retry_preserves_concurrent_write(self) -> None:
+        backend = InMemoryHubBackend()
+        client_a = LeagueRegistryClient(REPO_ID, backend=backend)
+        client_b = LeagueRegistryClient(REPO_ID, backend=backend)
+
+        # Seed initial registry
+        client_a.register_snapshot("seed_snap", {"mode": "joint"})
+
+        injected_once = False
+        orig_commit = backend.commit_files
+
+        def racing_commit(repo_id, operations, *, commit_message, parent_commit, repo_type="model"):
+            nonlocal injected_once
+            if not injected_once and "worker_a" in commit_message:
+                injected_once = True
+                # Concurrent writer advances tip SHA between client_a's read and commit
+                client_b.register_snapshot("snap_b", {"mode": "exploiter"}, is_exploiter=True)
+            return orig_commit(
+                repo_id,
+                operations,
+                commit_message=commit_message,
+                parent_commit=parent_commit,
+                repo_type=repo_type,
+            )
+
+        backend.commit_files = racing_commit  # type: ignore[method-assign]
+
+        def _mutator_a(reg):
+            reg["snapshots"]["snap_a"] = {"mode": "specialist", "specialist_mask": 3}
+            reg["generation"] = reg.get("generation", 0) + 1
+            return reg
+
+        final_reg, _ = client_a.update_registry_cas(
+            _mutator_a,
+            commit_message="Update from worker_a",
+            base_backoff_s=0.001,
+        )
+
+        assert injected_once is True
+        assert "seed_snap" in final_reg["snapshots"]
+        assert "snap_a" in final_reg["snapshots"]
+        assert "snap_b" in final_reg["snapshots"]
+        assert "snap_b" in final_reg["active_exploiters"]
+        assert final_reg["generation"] == 3
+
+    def test_multithreaded_concurrent_registrations(self) -> None:
+        backend = InMemoryHubBackend()
+        num_threads = 8
+
+        def _worker(idx: int) -> None:
+            client = LeagueRegistryClient(REPO_ID, backend=backend)
+            client.register_snapshot(
+                f"snap_{idx}",
+                {"worker": idx, "mode": "specialist"},
+                is_anchor=(idx % 2 == 0),
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as pool:
+            futures = [pool.submit(_worker, i) for i in range(num_threads)]
+            for fut in futures:
+                fut.result()
+
+        verifier = LeagueRegistryClient(REPO_ID, backend=backend)
+        final_reg, _ = verifier.load_registry()
+        assert final_reg["generation"] == num_threads
+        assert len(final_reg["snapshots"]) == num_threads
+        for i in range(num_threads):
+            assert f"snap_{i}" in final_reg["snapshots"]
+
+    def test_upload_artifact_bundle_and_delete_paths(self, tmp_path: Path) -> None:
+        backend = InMemoryHubBackend()
+        client = LeagueRegistryClient(REPO_ID, backend=backend)
+
+        bundle_dir = tmp_path / "bundle"
+        (bundle_dir / "nested").mkdir(parents=True)
+        (bundle_dir / "actor.msgpack").write_bytes(b"actor-bytes")
+        (bundle_dir / "nested" / "meta.json").write_text('{"ok": true}', encoding="utf-8")
+
+        client.upload_artifact_bundle(
+            bundle_dir,
+            "smoke/run_123",
+            commit_message="Upload smoke bundle",
+        )
+        assert backend.upload_folder_calls == 1
+        assert backend.commit_calls == 1
+        assert backend.read_file_bytes(REPO_ID, "smoke/run_123/actor.msgpack") == b"actor-bytes"
+        assert (
+            backend.read_file_bytes(REPO_ID, "smoke/run_123/nested/meta.json")
+            == b'{"ok": true}'
+        )
+
+        downloaded = backend.download_file(
+            REPO_ID, "smoke/run_123/actor.msgpack", tmp_path / "dl"
+        )
+        assert downloaded.read_bytes() == b"actor-bytes"
+
+        client.delete_paths(
+            ["smoke/run_123/actor.msgpack", "smoke/run_123/nested/meta.json"],
+            commit_message="Cleanup smoke",
+        )
+        assert backend.read_file_bytes(REPO_ID, "smoke/run_123/actor.msgpack") is None
+        assert backend.read_file_bytes(REPO_ID, "smoke/run_123/nested/meta.json") is None
+
+    def test_hf_hub_backend_maps_412_to_cas_conflict(self) -> None:
+        from huggingface_hub.errors import HfHubHTTPError
+
+        backend = HfHubBackend(token="hf_test_dummy")
+        mock_api = MagicMock()
+        mock_resp = SimpleNamespace(status_code=412, text="Precondition Failed", headers={}, request=None)
+        err = HfHubHTTPError("412 Client Error: Precondition Failed for parent_commit", response=mock_resp)
+        mock_api.create_commit.side_effect = err
+        backend._api = mock_api
+
+        with pytest.raises(CASConflictError):
+            backend.commit_files(
+                REPO_ID,
+                [FileCommitOp(path_in_repo="league_registry.json", content=b"{}")],
+                commit_message="test",
+                parent_commit="abc123",
+            )
+
+
+class TestKaggleTemplates:
+    @pytest.mark.parametrize(
+        ("rel_dir", "expected_slug", "expected_script", "is_tpu"),
+        [
+            (
+                "kinetix/workers/kaggle_templates/tpu_v5e8",
+                "miles2542/kinetix-tpu-v5e8-worker",
+                "run_tpu_worker.py",
+                True,
+            ),
+            (
+                "kinetix/workers/kaggle_templates/gpu_t4",
+                "miles2542/kinetix-gpu-t4-worker",
+                "run_gpu_worker.py",
+                False,
+            ),
+        ],
+    )
+    def test_kaggle_template_metadata_and_syntax(
+        self,
+        rel_dir: str,
+        expected_slug: str,
+        expected_script: str,
+        is_tpu: bool,
+    ) -> None:
+        tpl_dir = REPO_ROOT / rel_dir
+        meta = json.loads((tpl_dir / "kernel-metadata.json").read_text(encoding="utf-8"))
+
+        assert meta["id"] == expected_slug
+        assert meta["code_file"] == expected_script
+        assert meta["language"] == "python"
+        assert meta["kernel_type"] == "script"
+        assert meta["is_private"] == "true"
+        assert meta["enable_internet"] == "true"
+
+        if is_tpu:
+            assert meta["enable_tpu"] == "true"
+            assert meta["enable_gpu"] == "false"
+            assert meta["machine_shape"] == "TpuV5E8"
+        else:
+            assert meta["enable_gpu"] == "true"
+            assert meta["enable_tpu"] == "false"
+
+        script_text = (tpl_dir / expected_script).read_text(encoding="utf-8")
+        ast.parse(script_text)
+        assert "UserSecretsClient" in script_text
+        assert "HF_TOKEN" in script_text
+        assert "kinetix.workers.train_worker" in script_text
+        assert "constraints.txt" in script_text
+        assert "_installed_jax_pins" in script_text
+        assert "Preinstalled JAX version changed" in script_text
+        assert "C:\\Users\\" not in script_text
+
+
+class TestColabLauncher:
+    def test_build_remote_script_has_try_finally_unassign_and_valid_syntax(self) -> None:
+        script = colab_run.build_remote_script(
+            mode="smoke",
+            branch="main",
+            hf_repo=REPO_ID,
+            max_steps=5,
+            wall_clock_minutes=20.0,
+            extra_args=["--cleanup-smoke"],
+        )
+        ast.parse(script)
+        assert "try:" in script
+        assert "finally:" in script
+        assert "from google.colab import runtime" in script
+        assert "runtime.unassign()" in script
+        assert "kinetix.workers.train_worker" in script
+        assert "--cleanup-smoke" in script
+        assert "constraints.txt" in script
+        assert "_installed_jax_pins" in script
+        assert "Preinstalled JAX version changed" in script
+
+    def test_build_colab_command_and_dry_run_redacts_token(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        cmd = colab_run.build_colab_command(
+            "job.py",
+            gpu="L4",
+            high_mem=True,
+            timeout=0,
+            session_name="kinetix-test-session",
+            env_vars={"HF_TOKEN": "hf_secret_123", "FOO": "bar"},
+        )
+        assert cmd[:4] == ["colab", "run", "--session", "kinetix-test-session"]
+        assert "--gpu" in cmd and "L4" in cmd
+        assert "--high-mem" in cmd
+        assert "--timeout" in cmd and "0" in cmd
+        assert "HF_TOKEN=hf_secret_123" in cmd
+
+        monkeypatch.setenv("HF_TOKEN", "hf_super_secret_token")
+        rc = colab_run.main(["--gpu", "T4", "--mode", "smoke", "--dry-run"])
+        assert rc == 0
+        captured = capsys.readouterr()
+        assert "--session kinetix-" in captured.out
+        assert "hf_super_secret_token" not in captured.out
+        assert "HF_TOKEN=***" in captured.out
+
+    def test_cleanup_leaked_sessions_is_scoped_to_session_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if cmd == ["colab", "sessions"]:
+                return SimpleNamespace(
+                    returncode=0,
+                    stdout="kinetix-other-999\nkinetix-mine-123\n",
+                    stderr="",
+                )
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        monkeypatch.setattr(colab_run.subprocess, "run", fake_run)
+        colab_run._cleanup_leaked_sessions("kinetix-mine-123")
+        assert calls == [
+            ["colab", "sessions"],
+            ["colab", "stop", "-s", "kinetix-mine-123"],
+        ]
+
+        calls.clear()
+        colab_run._cleanup_leaked_sessions("kinetix-not-present")
+        assert calls == [["colab", "sessions"]]
+
+    def test_build_colab_command_rejects_gpu_and_tpu_together(self) -> None:
+        with pytest.raises(ValueError, match="Cannot specify both"):
+            colab_run.build_colab_command("job.py", gpu="T4", tpu="V5E1")
+
+
+class TestTrainWorkerCLI:
+    def test_cli_defaults_and_all_modes(self) -> None:
+        default_args = parse_args([])
+        assert default_args.mode == "smoke"
+        assert default_args.wall_clock_minutes == 30.0
+        assert default_args.balance_mode == "competitive"
+        assert default_args.specialist_mask == 1
+        assert default_args.pool_size == 16
+        assert default_args.envs_per_device == 64
+        assert default_args.rollout_len == 64
+        assert default_args.seed == 42
+        assert default_args.cleanup_smoke is False
+
+        for mode in ("specialist", "joint", "exploiter", "eval", "smoke"):
+            parsed = parse_args(["--mode", mode, "--balance-mode", "unbound_avatar", "--specialist-mask", "15"])
+            assert parsed.mode == mode
+            assert parsed.balance_mode == "unbound_avatar"
+            assert parsed.specialist_mask == 15
+
+    def test_cli_rejects_invalid_specialist_mask(self) -> None:
+        with pytest.raises(SystemExit):
+            parse_args(["--specialist-mask", "0"])
+        with pytest.raises(SystemExit):
+            parse_args(["--specialist-mask", "16"])
+
+    def test_compute_deadline_safety_margin(self) -> None:
+        deadline, margin = compute_deadline(30.0, start_monotonic=1000.0)
+        assert margin == pytest.approx(3.0)
+        assert deadline == pytest.approx(1000.0 + 27.0 * 60.0)
+
+        deadline_long, margin_long = compute_deadline(480.0, start_monotonic=1000.0)
+        assert margin_long == pytest.approx(5.0)
+        assert deadline_long == pytest.approx(1000.0 + 475.0 * 60.0)
+
+
+def _extract_json_events(stdout: str) -> list[dict]:
+    events = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            events.append(json.loads(line))
+    return events
+
+
+class TestTrainWorkerEndToEnd:
+    def test_smoke_mode_end_to_end(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from kinetix.workers import train_worker
+
+        work_dir = tmp_path / "smoke_work"
+        rc = train_worker.main(
+            [
+                "--mode",
+                "smoke",
+                "--max-steps",
+                "2",
+                "--pool-size",
+                "2",
+                "--envs-per-device",
+                "4",
+                "--rollout-len",
+                "8",
+                "--work-dir",
+                str(work_dir),
+            ]
+        )
+        assert rc == 0
+        events = _extract_json_events(capsys.readouterr().out)
+        summary = [e for e in events if e.get("event") == "worker_summary"][-1]
+        assert summary["mode"] == "smoke"
+        assert summary["zero_nan_ok"] is True
+        assert summary["steps_done"] == 2
+
+    def test_joint_mode_saves_and_resumes_cleanly(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from kinetix.workers import train_worker
+
+        work_dir = tmp_path / "joint_work"
+        argv = [
+            "--mode",
+            "joint",
+            "--max-steps",
+            "1",
+            "--pool-size",
+            "2",
+            "--envs-per-device",
+            "4",
+            "--rollout-len",
+            "8",
+            "--work-dir",
+            str(work_dir),
+        ]
+        rc1 = train_worker.main(argv)
+        assert rc1 == 0
+        events1 = _extract_json_events(capsys.readouterr().out)
+        summary1 = [e for e in events1 if e.get("event") == "worker_summary"][-1]
+        assert summary1["zero_nan_ok"] is True
+        step1 = summary1["optimizer_step"]
+        assert step1 > 0
+        assert (work_dir / "checkpoints" / "latest" / "joint" / "params.msgpack").exists()
+
+        rc2 = train_worker.main(argv)
+        assert rc2 == 0
+        events2 = _extract_json_events(capsys.readouterr().out)
+        summary2 = [e for e in events2 if e.get("event") == "worker_summary"][-1]
+        assert summary2["zero_nan_ok"] is True
+        assert summary2["optimizer_step"] == 2 * step1
+
+    def test_eval_mode_writes_report_and_kxr_replays(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        from kinetix.workers import train_worker
+
+        work_dir = tmp_path / "eval_work"
+        rc = train_worker.main(
+            [
+                "--mode",
+                "eval",
+                "--eval-matches-per-pair",
+                "1",
+                "--eval-max-ticks",
+                "10",
+                "--work-dir",
+                str(work_dir),
+            ]
+        )
+        assert rc == 0
+        events = _extract_json_events(capsys.readouterr().out)
+        summary = [e for e in events if e.get("event") == "worker_summary"][-1]
+        assert summary["mode"] == "eval"
+        assert summary["curated_count"] >= 1
+        assert (work_dir / "eval_report.json").exists()
+        kxr_files = list((work_dir / "curated_replays").glob("*.kxr"))
+        assert len(kxr_files) >= 1
+

@@ -1,0 +1,14 @@
+{
+  "id": "miles2542/kinetix-gpu-t4-worker",
+  "title": "kinetix-gpu-t4-worker",
+  "code_file": "run_gpu_worker.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": "true",
+  "enable_gpu": "true",
+  "enable_tpu": "false",
+  "enable_internet": "true",
+  "dataset_sources": [],
+  "competition_sources": [],
+  "kernel_sources": []
+}
