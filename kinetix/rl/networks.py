@@ -44,25 +44,6 @@ def _resolve_compute_dtype(name: str) -> jnp.dtype:
     return _COMPUTE_DTYPES[name]
 
 
-def _resolve_dot_precision(compute_dtype: str) -> Any:
-    """Resolve a compute_dtype string to an FP32-accumulating DotAlgorithmPreset."""
-    _resolve_compute_dtype(compute_dtype)
-    if compute_dtype == "float32":
-        return None
-    preset_cls = getattr(jax.lax, "DotAlgorithmPreset", None)
-    if compute_dtype == "bfloat16":
-        return (
-            getattr(preset_cls, "BF16_BF16_F32", jax.lax.Precision.DEFAULT)
-            if preset_cls is not None
-            else jax.lax.Precision.DEFAULT
-        )
-    return (
-        getattr(preset_cls, "F16_F16_F32", jax.lax.Precision.DEFAULT)
-        if preset_cls is not None
-        else jax.lax.Precision.DEFAULT
-    )
-
-
 @dataclass(frozen=True)
 class NetworkConfig:
     """Architecture widths and compute precision for Actor and Privileged CTDE Critic."""
@@ -123,15 +104,17 @@ class _Linear(nn.Module):
 
     @nn.compact
     def __call__(self, x: jnp.ndarray) -> jnp.ndarray:
-        x_f32 = x.astype(jnp.float32)
-        in_features = x_f32.shape[-1]
+        dot_dtype = _resolve_compute_dtype(self.compute_dtype)
+        in_features = x.shape[-1]
         kernel = self.param("kernel", self.kernel_init, (in_features, self.features), jnp.float32)
-        precision = _resolve_dot_precision(self.compute_dtype)
+        x_in = x.astype(dot_dtype)
+        k_in = kernel.astype(dot_dtype)
+        # Operand cast + FP32 preferred_element_type lowers natively on both CUDA T4 (FP16) and TPU v5e (BF16).
         y = jax.lax.dot_general(
-            x_f32,
-            kernel,
-            (((x_f32.ndim - 1,), (0,)), ((), ())),
-            precision=precision,
+            x_in,
+            k_in,
+            (((x_in.ndim - 1,), (0,)), ((), ())),
+            precision=jax.lax.Precision.DEFAULT if dot_dtype != jnp.float32 else None,
             preferred_element_type=jnp.float32,
         )
         if self.use_bias:
