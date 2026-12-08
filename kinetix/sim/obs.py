@@ -46,7 +46,12 @@ def get_action_mask(state: EnvState) -> ActionMask:
         jnp.eye(1, NUM_MOVE, dtype=jnp.bool_),  # Only stop (0) allowed
     )
 
-    aim_mask = jnp.ones((MAX_FIGHTERS, NUM_AIM), dtype=jnp.bool_)
+    can_turn = can_act & (f.cast_ability == 0)
+    aim_mask = jnp.where(
+        can_turn[:, None],
+        jnp.ones((MAX_FIGHTERS, NUM_AIM), dtype=jnp.bool_),
+        jnp.eye(1, NUM_AIM, dtype=jnp.bool_),
+    )
 
     # Verb availability
     is_casting = f.cast_ability != 0

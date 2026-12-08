@@ -331,3 +331,22 @@ def test_shrine_capture_and_overtime_storm():
     assert bool(s_ot.objectives.storm_active)
     assert float(s_ot.objectives.storm_radius) < 11.0
     assert float(s_ot.fighters.hp[2]) < hp_pre
+
+
+def test_aim_mask_collapses_when_cannot_turn():
+    cfg = default_config()
+    s = reset(jax.random.PRNGKey(9), make_element_masks_1v1(0x01, 0x02), config=cfg)
+    mask0 = get_action_mask(s)
+    assert int(jnp.sum(mask0.aim[0])) == 64
+    assert int(jnp.sum(mask0.aim[1])) == 1  # inactive slot
+
+    # Stunned or casting fighter cannot turn -> aim collapses to single bin (0) to eliminate dummy entropy
+    s_blocked = s._replace(
+        fighters=s.fighters._replace(
+            stunned_ticks=s.fighters.stunned_ticks.at[0].set(5),
+            cast_ability=s.fighters.cast_ability.at[2].set(jnp.uint8(6)),
+        )
+    )
+    mask1 = get_action_mask(s_blocked)
+    assert int(jnp.sum(mask1.aim[0])) == 1 and bool(mask1.aim[0, 0])
+    assert int(jnp.sum(mask1.aim[2])) == 1 and bool(mask1.aim[2, 0])
