@@ -534,4 +534,4 @@ def make_sharded_train_step(
         out_specs=(P(), P("devices"), P()),
         check_vma=False,
     )
-    return jax.jit(sharded_fn)
+    return jax.jit(sharded_fn, donate_argnums=(0, 1))

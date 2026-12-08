@@ -516,6 +516,8 @@ class TestTrainWorkerEndToEnd:
 
         monkeypatch.setattr(league_mod, "allocate_opponent_blocks", fake_alloc)
         monkeypatch.setattr(league_mod, "gather_block_opponent_params", counting_gather)
+        monkeypatch.setenv("KINETIX_OPPONENT_REFRESH_INTERVAL", "1")
+        monkeypatch.setenv("KINETIX_ACTIVE_BLOCKS", "2")
 
         work_dir = tmp_path / "league_cache_work"
         rc = train_worker.main(
@@ -538,4 +540,23 @@ class TestTrainWorkerEndToEnd:
         assert calls["alloc"] == 3
         # Step 0 gathers, Step 1 hits cache, Step 2 switches block and gathers again
         assert calls["gather"] == 2
+
+    def test_runtime_hyperparams_hardware_defaults_and_env_overrides(self, monkeypatch) -> None:
+        from kinetix.workers import train_worker
+
+        args_joint = parse_args(["--mode", "joint"])
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="tpu") == (512, 32, 2, 4, 4)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="gpu") == (256, 32, 2, 4, 4)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="cpu") == (64, 16, 4, 4, 4)
+
+        args_exp = parse_args(["--mode", "exploiter"])
+        assert train_worker._resolve_runtime_hyperparams(args_exp, is_smoke=False, backend="tpu") == (512, 32, 2, 4, 1)
+
+        monkeypatch.setenv("KINETIX_ENVS_PER_DEVICE", "128")
+        monkeypatch.setenv("KINETIX_ROLLOUT_LEN", "24")
+        monkeypatch.setenv("KINETIX_NUM_EPOCHS", "3")
+        monkeypatch.setenv("KINETIX_NUM_MINIBATCHES", "8")
+        monkeypatch.setenv("KINETIX_ACTIVE_BLOCKS", "2")
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="tpu") == (128, 24, 3, 8, 2)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=True, backend="cpu") == (128, 24, 3, 8, 2)
 

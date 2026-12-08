@@ -49,6 +49,14 @@ def _specialist_mask_type(value: str) -> int:
     return ival
 
 
+class _TrackExplicitIntAction(argparse.Action):
+    """Store integer CLI value and mark it as explicitly provided."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, int(values))
+        setattr(namespace, f"_explicit_{self.dest}", True)
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m kinetix.workers.train_worker",
@@ -99,12 +107,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--envs-per-device",
         type=int,
+        action=_TrackExplicitIntAction,
         default=64,
         help="Number of vectorized environments per accelerator device.",
     )
     parser.add_argument(
         "--rollout-len",
         type=int,
+        action=_TrackExplicitIntAction,
         default=64,
         help="Rollout horizon length per PPO update.",
     )
@@ -249,16 +259,68 @@ def _resolve_num_minibatches(envs_per_device: int, desired: int = 4) -> int:
     return 1
 
 
+def _resolve_runtime_hyperparams(
+    args: argparse.Namespace,
+    *,
+    is_smoke: bool,
+    backend: str | None = None,
+) -> tuple[int, int, int, int, int]:
+    """Resolve (envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks)."""
+    be = jax.default_backend() if backend is None else backend
+    if is_smoke:
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 1, 2
+    elif be == "tpu":
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 512, 32, 2, 4
+    elif be == "gpu":
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 256, 32, 2, 4
+    else:
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 4, 4
+
+    env_envs = os.environ.get("KINETIX_ENVS_PER_DEVICE", "").strip()
+    if env_envs:
+        envs_per_dev = int(env_envs)
+    elif getattr(args, "_explicit_envs_per_device", False):
+        envs_per_dev = int(args.envs_per_device)
+    else:
+        envs_per_dev = hw_envs
+
+    env_rollout = os.environ.get("KINETIX_ROLLOUT_LEN", "").strip()
+    if env_rollout:
+        rollout_len = int(env_rollout)
+    elif getattr(args, "_explicit_rollout_len", False):
+        rollout_len = min(int(args.rollout_len), 16) if is_smoke else int(args.rollout_len)
+    else:
+        rollout_len = hw_rollout
+
+    env_epochs = os.environ.get("KINETIX_NUM_EPOCHS", "").strip()
+    num_epochs = int(env_epochs) if env_epochs else hw_epochs
+
+    env_mb = os.environ.get("KINETIX_NUM_MINIBATCHES", "").strip()
+    num_minibatches = int(env_mb) if env_mb else _resolve_num_minibatches(envs_per_dev, desired=hw_mb)
+
+    env_ab = os.environ.get("KINETIX_ACTIVE_BLOCKS", "").strip()
+    if env_ab:
+        active_blocks = int(env_ab)
+    else:
+        default_ab = 1 if args.mode == "exploiter" else 4
+        active_blocks = default_ab if envs_per_dev >= default_ab else max(1, envs_per_dev)
+
+    return envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks
+
+
 def _validate_league_shapes(
     envs_per_device: int,
     pool_size: int,
+    active_blocks: int,
     num_minibatches: int,
 ) -> None:
     if pool_size < 1:
         raise ValueError(f"pool_size must be >= 1, got {pool_size}")
-    if envs_per_device % pool_size != 0:
+    if active_blocks < 1:
+        raise ValueError(f"active_blocks must be >= 1, got {active_blocks}")
+    if envs_per_device % active_blocks != 0:
         raise ValueError(
-            f"envs_per_device ({envs_per_device}) must be divisible by pool_size ({pool_size})"
+            f"envs_per_device ({envs_per_device}) must be divisible by active_blocks ({active_blocks})"
         )
     if envs_per_device % num_minibatches != 0:
         raise ValueError(
@@ -499,13 +561,13 @@ def _run_smoke(
     )
 
     num_devices = max(1, len(list(mesh.devices.flat)))
-    envs_per_dev = args.envs_per_device
     pool_size = args.pool_size
-    num_minibatches = _resolve_num_minibatches(envs_per_dev, desired=2)
-    _validate_league_shapes(envs_per_dev, pool_size, num_minibatches)
+    envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks = (
+        _resolve_runtime_hyperparams(args, is_smoke=True)
+    )
+    _validate_league_shapes(envs_per_dev, pool_size, active_blocks, num_minibatches)
 
     total_envs = envs_per_dev * num_devices
-    rollout_len = min(args.rollout_len, 16)
     steps = max(2, args.max_steps) if args.max_steps is not None else 2
 
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
@@ -514,9 +576,9 @@ def _run_smoke(
         num_envs=total_envs,
         rollout_len=rollout_len,
         num_minibatches=num_minibatches,
-        num_epochs=1,
+        num_epochs=num_epochs,
     )
-    league_cfg = LeagueConfig(pool_size=pool_size, mode="joint")
+    league_cfg = LeagueConfig(pool_size=pool_size, mode="joint", num_blocks=active_blocks)
 
     rng = jax.random.PRNGKey(args.seed)
     rng, init_key, carry_key = jax.random.split(rng, 3)
@@ -658,29 +720,32 @@ def _run_league_train(
         compute_loadout_sampling_probs,
         compute_opponent_loadout_probs,
         gather_block_opponent_params,
+        make_sharded_block_reset,
         make_sharded_league_train_step,
-        reset_switched_blocks_sharded,
         update_pool_winrates,
     )
 
     num_devices = max(1, len(list(mesh.devices.flat)))
-    envs_per_dev = args.envs_per_device
     pool_size = args.pool_size
-    num_minibatches = _resolve_num_minibatches(envs_per_dev, desired=4)
-    _validate_league_shapes(envs_per_dev, pool_size, num_minibatches)
+    envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks = (
+        _resolve_runtime_hyperparams(args, is_smoke=False)
+    )
+    _validate_league_shapes(envs_per_dev, pool_size, active_blocks, num_minibatches)
 
     total_envs = envs_per_dev * num_devices
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     ppo_config = PPOConfig(
         num_envs=total_envs,
-        rollout_len=args.rollout_len,
+        rollout_len=rollout_len,
         num_minibatches=num_minibatches,
+        num_epochs=num_epochs,
     )
     league_cfg = LeagueConfig(
         pool_size=pool_size,
         mode=args.mode,
         specialist_mask=args.specialist_mask,
+        num_blocks=active_blocks,
     )
 
     rng = jax.random.PRNGKey(args.seed)
@@ -715,6 +780,12 @@ def _run_league_train(
         tx=tx,
         opponent_loadout_probs=opp_loadout_probs,
     )
+    block_reset_fn = make_sharded_block_reset(
+        mesh=mesh,
+        env_config=env_config,
+        opponent_loadout_probs=opp_loadout_probs,
+        use_team_symmetry=ppo_config.use_team_symmetry,
+    )
 
     compile_time_s = 0.0
     steady_start = time.monotonic()
@@ -726,7 +797,7 @@ def _run_league_train(
 
     prev_block_indices: np.ndarray | None = None
     prev_self_play_mask: np.ndarray | None = None
-    refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "1")))
+    refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "16")))
     cached_opp_key: tuple[tuple[int, ...], tuple[str, ...]] | None = None
     cached_sp_mask: np.ndarray | None = None
     cached_loadout_probs: np.ndarray | None = None
@@ -755,22 +826,26 @@ def _run_league_train(
             specialist_mask=league_cfg.specialist_mask,
             alpha=league_cfg.inverse_winrate_alpha,
         )
+        loadout_probs_np = np.asarray(loadout_probs, dtype=np.float32)
+        if (
+            sharded_loadout_probs is None
+            or cached_loadout_probs is None
+            or not np.array_equal(loadout_probs_np, cached_loadout_probs)
+        ):
+            sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
+            cached_loadout_probs = loadout_probs_np
+
         if prev_block_indices is not None and prev_self_play_mask is not None:
             changed_blocks = (block_indices != prev_block_indices) | (
                 self_play_mask != prev_self_play_mask
             )
             if bool(np.any(changed_blocks)):
                 rng, k_reset = jax.random.split(rng)
-                sharded_carry = shard_rollout_carry(
-                    reset_switched_blocks_sharded(
-                        sharded_carry,
-                        jnp.asarray(changed_blocks, dtype=jnp.bool_),
-                        rng_key=k_reset,
-                        env_config=env_config,
-                        loadout_probs=loadout_probs,
-                        opponent_loadout_probs=opp_loadout_probs,
-                    ),
-                    mesh,
+                sharded_carry = block_reset_fn(
+                    sharded_carry,
+                    jnp.asarray(changed_blocks, dtype=jnp.bool_),
+                    k_reset,
+                    sharded_loadout_probs,
                 )
         prev_block_indices = block_indices.copy()
         prev_self_play_mask = self_play_mask.copy()
@@ -790,15 +865,6 @@ def _run_league_train(
                 jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh
             )
             cached_sp_mask = self_play_mask.copy()
-
-        loadout_probs_np = np.asarray(loadout_probs, dtype=np.float32)
-        if (
-            sharded_loadout_probs is None
-            or cached_loadout_probs is None
-            or not np.array_equal(loadout_probs_np, cached_loadout_probs)
-        ):
-            sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
-            cached_loadout_probs = loadout_probs_np
 
         t0 = time.monotonic()
         sharded_state, sharded_carry, metrics = step_fn(

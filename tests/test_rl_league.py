@@ -19,6 +19,7 @@ from kinetix.rl.league import (
     compute_pfsp_probs,
     gather_block_opponent_params,
     init_league_pool,
+    make_sharded_block_reset,
     make_sharded_league_train_step,
     reset_switched_blocks,
     reset_switched_blocks_sharded,
@@ -493,6 +494,29 @@ def test_reset_switched_blocks() -> None:
     assert np.all(np.asarray(sharded_reset.env_state.tick)[:, changed_envs] == 0)
     assert np.all(np.asarray(sharded_reset.env_state.tick)[:, ~changed_envs] == 3)
     assert np.all(np.asarray(sharded_reset.opp_actor_carry)[:, changed_envs] == 0.0)
+
+    # JIT-compiled sharded block reset with decoupled num_blocks
+    block_reset_fn = make_sharded_block_reset(
+        mesh,
+        env_config=env_cfg,
+        use_team_symmetry=True,
+    )
+    l_probs_rep = replicate_pytree(loadout_probs, mesh)
+    sharded_reset_jit = block_reset_fn(
+        sharded,
+        replicate_pytree(changed_blocks, mesh),
+        replicate_pytree(jax.random.PRNGKey(102), mesh),
+        l_probs_rep,
+    )
+    assert np.all(np.asarray(sharded_reset_jit.env_state.tick)[:, changed_envs] == 0)
+    assert np.all(np.asarray(sharded_reset_jit.env_state.tick)[:, ~changed_envs] == 3)
+
+    # Decoupled active_blocks < pool_size
+    cfg_decoupled = LeagueConfig(pool_size=8, num_blocks=2, mode="joint")
+    pool8 = init_league_pool(init_rl_params(jax.random.PRNGKey(5), TINY_NET).actor, pool_size=8)
+    b_idx, sp_m = allocate_opponent_blocks(pool8, cfg_decoupled, np.random.default_rng(7))
+    assert b_idx.shape == (2,)
+    assert sp_m.shape == (2,)
 
 
 @pytest.mark.parametrize("is_2v2", [False, True])

@@ -55,6 +55,7 @@ class LeagueConfig:
     specialist_opponent_mode: str = "all_single"  # "mirror" | "all_single" | "all_15"
     inverse_winrate_alpha: float = 1.0
     winrate_ema_decay: float = 0.9
+    num_blocks: int | None = None  # Active opponent blocks K_active (defaults to pool_size)
 
 
 @dataclass(frozen=True)
@@ -137,12 +138,15 @@ def allocate_opponent_blocks(
     config: LeagueConfig,
     rng: np.random.Generator | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Allocate K opponent pool slot indices and self-play flags for K contiguous env blocks."""
-    k = config.pool_size
-    if pool.valid_mask.shape[0] != k:
+    """Allocate K_active opponent pool slot indices and self-play flags for contiguous env blocks."""
+    pool_n = config.pool_size
+    if pool.valid_mask.shape[0] != pool_n:
         raise ValueError(
-            f"pool size ({pool.valid_mask.shape[0]}) does not match config.pool_size ({k})"
+            f"pool size ({pool.valid_mask.shape[0]}) does not match config.pool_size ({pool_n})"
         )
+    k = pool_n if config.num_blocks is None else config.num_blocks
+    if k < 1:
+        raise ValueError(f"num_blocks must be >= 1, got {k}")
     if rng is None:
         rng = np.random.default_rng()
 
@@ -169,7 +173,7 @@ def allocate_opponent_blocks(
 
     if n_pfsp > 0:
         block_slot_indices[n_self : n_self + n_pfsp] = rng.choice(
-            k, size=n_pfsp, replace=True, p=pfsp_probs
+            pool_n, size=n_pfsp, replace=True, p=pfsp_probs
         ).astype(np.int32)
 
     if n_exp > 0:
@@ -181,7 +185,7 @@ def allocate_opponent_blocks(
         else:
             exp_probs = pfsp_probs
         block_slot_indices[n_self + n_pfsp :] = rng.choice(
-            k, size=n_exp, replace=True, p=exp_probs
+            pool_n, size=n_exp, replace=True, p=exp_probs
         ).astype(np.int32)
 
     return block_slot_indices, self_play_mask
@@ -411,6 +415,46 @@ def reset_switched_blocks_sharded(
     )(carry, dev_keys)
 
 
+def make_sharded_block_reset(
+    mesh: Mesh,
+    *,
+    env_config: EnvConfig,
+    opponent_loadout_probs: jnp.ndarray | None = None,
+    active_mask: jnp.ndarray | None = None,
+    use_team_symmetry: bool = True,
+):
+    """Build a JIT-compiled jax.shard_map block-reset function across ('devices',)."""
+
+    def _per_device_reset(
+        carry_sharded: RolloutCarry,
+        changed_blocks: jnp.ndarray,
+        rng_key: jnp.ndarray,
+        loadout_probs: jnp.ndarray,
+    ) -> RolloutCarry:
+        local_carry = jax.tree.map(lambda x: jnp.squeeze(x, axis=0), carry_sharded)
+        dev_key = jax.random.fold_in(rng_key, jax.lax.axis_index("devices"))
+        reset_carry = reset_switched_blocks(
+            local_carry,
+            changed_blocks,
+            rng_key=dev_key,
+            env_config=env_config,
+            loadout_probs=loadout_probs,
+            opponent_loadout_probs=opponent_loadout_probs,
+            active_mask=active_mask,
+            use_team_symmetry=use_team_symmetry,
+        )
+        return jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), reset_carry)
+
+    sharded_fn = jax.shard_map(
+        _per_device_reset,
+        mesh=mesh,
+        in_specs=(P("devices"), P(), P(), P()),
+        out_specs=P("devices"),
+        check_vma=False,
+    )
+    return jax.jit(sharded_fn, donate_argnums=(0,), out_shardings=NamedSharding(mesh, P("devices")))
+
+
 def collect_league_rollout(
     carry: RolloutCarry,
     learner_params: RLParams,
@@ -543,9 +587,9 @@ def collect_league_rollout(
         )
         is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
 
-        next_state, rewards, done, _info = jax.vmap(step, in_axes=(0, 0, None))(
-            c.env_state, action, env_config
-        )
+        next_state, rewards, done, _info = jax.vmap(
+            lambda s, a, cfg: step(s, a, cfg, record_events=False), in_axes=(0, 0, None)
+        )(c.env_state, action, env_config)
 
         slot_alive = c.env_state.fighters.active & c.env_state.fighters.alive
         learner_mask = is_learner_slot & slot_alive
@@ -704,4 +748,4 @@ def make_sharded_league_train_step(
         NamedSharding(mesh, P("devices")),
         NamedSharding(mesh, P()),
     )
-    return jax.jit(sharded_fn, out_shardings=out_shardings)
+    return jax.jit(sharded_fn, donate_argnums=(0, 1), out_shardings=out_shardings)

@@ -141,8 +141,9 @@ def test_shard_map_multi_device_parity() -> None:
         use_team_symmetry=True,
     )
     ts, tx = create_train_state(jax.random.PRNGKey(10), TINY_NET, ppo_cfg)
+    init_params_np = jax.tree.map(np.asarray, ts.params)
     ts_rep = replicate_pytree(ts, mesh)
-    opp_rep = replicate_pytree(ts.params.actor, mesh)
+    opp_rep = replicate_pytree(init_rl_params(jax.random.PRNGKey(11), TINY_NET).actor, mesh)
 
     # Build per-device RolloutCarries stacked along axis 0: (num_devices, envs_per_dev, ...)
     dev_keys = jax.random.split(jax.random.PRNGKey(20), num_devices)
@@ -159,7 +160,8 @@ def test_shard_map_multi_device_parity() -> None:
 
     # First call compiles; second call must reuse cache cleanly with zero recompilation
     ts_out1, sharded_carry1, m1 = sharded_step(ts_rep, sharded_carry, opp_rep)
-    ts_out2, sharded_carry2, m2 = sharded_step(ts_out1, sharded_carry1, ts_out1.params.actor)
+    opp_rep2 = jax.tree.map(jnp.copy, ts_out1.params.actor)
+    ts_out2, sharded_carry2, m2 = sharded_step(ts_out1, sharded_carry1, opp_rep2)
 
     assert int(ts_out2.step) == 2 * ppo_cfg.num_epochs * ppo_cfg.num_minibatches
     for k, v in m2.items():
@@ -169,7 +171,7 @@ def test_shard_map_multi_device_parity() -> None:
     # Verify params actually moved from initialization
     diff_norm = sum(
         float(jnp.sum(jnp.abs(a - b)))
-        for a, b in zip(jax.tree.leaves(ts.params), jax.tree.leaves(ts_out2.params), strict=True)
+        for a, b in zip(jax.tree.leaves(init_params_np), jax.tree.leaves(ts_out2.params), strict=True)
     )
     assert diff_norm > 0.0
 
