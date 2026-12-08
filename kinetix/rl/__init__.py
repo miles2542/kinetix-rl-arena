@@ -1,6 +1,7 @@
 """Kinetix RL Core: Entity-Attention Actor, Privileged CTDE Critic, and JIT Recurrent PPO."""
 
 from kinetix.rl.checkpoint import (
+    ARCH_VERSION,
     CHECKPOINT_FORMAT_VERSION,
     CheckpointData,
     configure_jax_fp32,
@@ -82,6 +83,7 @@ from kinetix.rl.rollout import (
 )
 
 __all__ = [
+    "ARCH_VERSION",
     "CHECKPOINT_FORMAT_VERSION",
     "KXR_ATTN_NONE_ID",
     "KXR_ATTN_SHRINE_ID",

@@ -11,6 +11,7 @@ import optax
 import pytest
 
 from kinetix.rl.checkpoint import (
+    ARCH_VERSION,
     configure_jax_fp32,
     load_actor_weights,
     load_checkpoint,
@@ -97,7 +98,7 @@ def test_actor_critic_shapes_1v1_and_2v2_parity() -> None:
         )
         assert vals.shape == (2,)
         assert vals.dtype == jnp.float32
-        assert c_carry.shape == (192,)
+        assert c_carry.shape == (128,)
         assert jnp.all(jnp.isfinite(vals))
 
 
@@ -213,7 +214,7 @@ def test_gru_carry_reset_on_done() -> None:
     assert jnp.allclose(out_reset.carry, out_zero.carry, atol=1e-6)
     assert jnp.allclose(out_reset.logits.verb, out_zero.logits.verb, atol=1e-6)
 
-    nonzero_c_carry = jnp.ones((COMPACT_CFG.gru_hidden,), dtype=jnp.float32) * -2.5
+    nonzero_c_carry = jnp.ones((COMPACT_CFG.critic_gru_hidden,), dtype=jnp.float32) * -2.5
     zero_c_carry = init_critic_carry((), COMPACT_CFG)
     v_reset, c_reset = critic.apply(params.critic, cstate, nonzero_c_carry, jnp.bool_(True))
     v_zero, c_zero = critic.apply(params.critic, cstate, zero_c_carry, jnp.bool_(False))
@@ -301,6 +302,23 @@ def test_checkpoint_roundtrip(tmp_path: Path) -> None:
     for a, b in zip(jax.tree.leaves(params.actor), jax.tree.leaves(restored_actor), strict=True):
         assert jnp.array_equal(a, b)
 
+    # Incompatible or missing arch_version raises ValueError cleanly
+    import json
+
+    meta_file = ckpt_dir / "meta.json"
+    meta_data = json.loads(meta_file.read_text(encoding="utf-8"))
+    assert meta_data["arch_version"] == ARCH_VERSION
+
+    meta_data["arch_version"] = ARCH_VERSION - 1
+    meta_file.write_text(json.dumps(meta_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Incompatible checkpoint arch_version"):
+        load_checkpoint(ckpt_dir, zero_params)
+
+    del meta_data["arch_version"]
+    meta_file.write_text(json.dumps(meta_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="Incompatible checkpoint arch_version"):
+        load_checkpoint(ckpt_dir, zero_params)
+
 
 def test_all_entities_masked_finite_and_kxr_none_ids() -> None:
     params = init_rl_params(jax.random.PRNGKey(31), COMPACT_CFG)
@@ -358,14 +376,17 @@ def test_all_entities_masked_finite_and_kxr_none_ids() -> None:
     # Direct all-False memory_mask guard on _QueryCrossAttentionBlock
     block = _QueryCrossAttentionBlock(
         d_model=COMPACT_CFG.d_model,
+        d_kv=COMPACT_CFG.d_kv,
         num_heads=COMPACT_CFG.num_heads,
         ffn_mult=COMPACT_CFG.ffn_mult,
     )
+    kv_head_dim = COMPACT_CFG.d_kv // COMPACT_CFG.num_heads
     q = jnp.ones((2, 1, COMPACT_CFG.d_model), dtype=jnp.float32)
-    m = jnp.ones((2, 8, COMPACT_CFG.d_model), dtype=jnp.float32)
+    k = jnp.ones((2, COMPACT_CFG.num_heads, 8, kv_head_dim), dtype=jnp.float32)
+    v = jnp.ones((2, COMPACT_CFG.num_heads, 8, kv_head_dim), dtype=jnp.float32)
     all_false_mask = jnp.zeros((2, 8), dtype=jnp.bool_)
-    b_params = block.init(jax.random.PRNGKey(33), q, m, all_false_mask)
-    uq, aw = block.apply(b_params, q, m, all_false_mask)
+    b_params = block.init(jax.random.PRNGKey(33), q, k, v, all_false_mask)
+    uq, aw = block.apply(b_params, q, k, v, all_false_mask)
     assert uq.shape == (2, 1, COMPACT_CFG.d_model)
     assert aw.shape == (2, COMPACT_CFG.num_heads, 1, 8)
     assert jnp.all(jnp.isfinite(uq))
@@ -393,7 +414,7 @@ def test_forward_sequence_matches_scan_across_resets() -> None:
     rst_a = jax.random.bernoulli(k_rst_a, p=0.3, shape=(T, B, MAX_FIGHTERS))
     rst_c = jax.random.bernoulli(k_rst_c, p=0.3, shape=(T, B))
     init_ca = jax.random.normal(k_ca, (B, MAX_FIGHTERS, cfg.gru_hidden), dtype=jnp.float32)
-    init_cc = jax.random.normal(k_cc, (B, cfg.gru_hidden), dtype=jnp.float32)
+    init_cc = jax.random.normal(k_cc, (B, cfg.critic_gru_hidden), dtype=jnp.float32)
 
     # Verify parameter PyTree initialized via forward_sequence matches __call__
     seq_actor_params = actor.init(jax.random.PRNGKey(41), obs_seq, init_ca, rst_a, method=EntityAttentionActor.forward_sequence)
@@ -496,3 +517,95 @@ def test_invalid_compute_dtype_rejected() -> None:
     bad_cfg = NetworkConfig(compute_dtype="float64")
     with pytest.raises(ValueError, match="Unsupported compute_dtype"):
         init_rl_params(jax.random.PRNGKey(61), bad_cfg)
+
+
+def test_mixed_precision_gradient_fidelity_1024_batch() -> None:
+    """Verify FP32-accumulating bfloat16/float16 gradients match float32 within < 2% over 1024 samples."""
+    configure_jax_fp32()
+    base_cfg = NetworkConfig(
+        d_model=32,
+        d_ent=24,
+        d_kv=32,
+        num_heads=4,
+        num_attn_layers=2,
+        gru_hidden=48,
+        ffn_mult=2,
+        critic_d_model=32,
+        critic_d_ent=16,
+        critic_d_kv=32,
+        critic_num_heads=4,
+        critic_num_attn_layers=1,
+        critic_gru_hidden=32,
+        critic_ffn_mult=2,
+        compute_dtype="float32",
+    )
+    params = init_rl_params(jax.random.PRNGKey(71), base_cfg)
+
+    env_cfg = default_config()
+    state = reset(jax.random.PRNGKey(72), make_element_masks_1v1(0x05, 0x0A), config=env_cfg)
+    obs = build_actor_observation(state, env_cfg)
+    cstate = build_critic_state(state, env_cfg)
+    amask = get_action_mask(state)
+
+    actor_f32 = EntityAttentionActor(config=base_cfg)
+    a_out = actor_f32.apply(
+        params.actor,
+        obs,
+        init_actor_carry((MAX_FIGHTERS,), base_cfg),
+        jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+    )
+    action, _, _ = sample_action(jax.random.PRNGKey(73), a_out.logits, amask)
+
+    batch_size = 1024
+    obs_batch = jax.tree.map(lambda x: jnp.repeat(x[None, ...], batch_size, axis=0), obs)
+    cstate_batch = jax.tree.map(lambda x: jnp.repeat(x[None, ...], batch_size, axis=0), cstate)
+    amask_batch = jax.tree.map(lambda x: jnp.repeat(x[None, ...], batch_size, axis=0), amask)
+    action_batch = jax.tree.map(lambda x: jnp.repeat(x[None, ...], batch_size, axis=0), action)
+    a_carry_batch = init_actor_carry((batch_size, MAX_FIGHTERS), base_cfg)
+    c_carry_batch = init_critic_carry((batch_size,), base_cfg)
+    a_rst_batch = jnp.zeros((batch_size, MAX_FIGHTERS), dtype=jnp.bool_)
+    c_rst_batch = jnp.zeros((batch_size,), dtype=jnp.bool_)
+
+    def compute_grads(compute_dtype: str):
+        cfg = NetworkConfig(
+            d_model=base_cfg.d_model,
+            d_ent=base_cfg.d_ent,
+            d_kv=base_cfg.d_kv,
+            num_heads=base_cfg.num_heads,
+            num_attn_layers=base_cfg.num_attn_layers,
+            gru_hidden=base_cfg.gru_hidden,
+            ffn_mult=base_cfg.ffn_mult,
+            critic_d_model=base_cfg.critic_d_model,
+            critic_d_ent=base_cfg.critic_d_ent,
+            critic_d_kv=base_cfg.critic_d_kv,
+            critic_num_heads=base_cfg.critic_num_heads,
+            critic_num_attn_layers=base_cfg.critic_num_attn_layers,
+            critic_gru_hidden=base_cfg.critic_gru_hidden,
+            critic_ffn_mult=base_cfg.critic_ffn_mult,
+            compute_dtype=compute_dtype,
+        )
+        actor = EntityAttentionActor(config=cfg)
+        critic = PrivilegedCTDECritic(config=cfg)
+
+        @jax.jit
+        def _grad_fn(p):
+            def loss_fn(p_in):
+                ao = actor.apply(p_in.actor, obs_batch, a_carry_batch, a_rst_batch)
+                lp, ent = evaluate_actions(ao.logits, amask_batch, action_batch)
+                vals, _ = critic.apply(p_in.critic, cstate_batch, c_carry_batch, c_rst_batch)
+                return -jnp.mean(lp) - 0.01 * jnp.mean(ent) + 0.5 * jnp.mean((vals - 0.5) ** 2)
+
+            return jax.grad(loss_fn)(p)
+
+        return _grad_fn(params)
+
+    grads_f32 = compute_grads("float32")
+    flat_f32 = jnp.concatenate([jnp.ravel(x) for x in jax.tree.leaves(grads_f32)])
+    norm_f32 = float(jnp.linalg.norm(flat_f32))
+    assert norm_f32 > 0.0
+
+    for dtype_name in ("bfloat16", "float16"):
+        grads_mp = compute_grads(dtype_name)
+        flat_mp = jnp.concatenate([jnp.ravel(x) for x in jax.tree.leaves(grads_mp)])
+        rel_err = float(jnp.linalg.norm(flat_mp - flat_f32)) / norm_f32
+        assert rel_err < 0.02, f"{dtype_name} relative gradient error {rel_err:.6f} >= 0.02"

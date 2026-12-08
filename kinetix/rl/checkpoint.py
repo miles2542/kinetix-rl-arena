@@ -13,6 +13,7 @@ import jax
 import jax.numpy as jnp
 
 CHECKPOINT_FORMAT_VERSION: int = 1
+ARCH_VERSION: int = 2
 
 
 def configure_jax_fp32() -> None:
@@ -73,6 +74,7 @@ def save_checkpoint(
 
     meta_payload = {
         "format_version": CHECKPOINT_FORMAT_VERSION,
+        "arch_version": ARCH_VERSION,
         "step": int(step),
         "has_opt_state": has_opt_state,
         "metadata": dict(metadata) if metadata is not None else {},
@@ -98,6 +100,12 @@ def load_checkpoint(
         raise FileNotFoundError(f"Incomplete checkpoint directory: {in_dir}")
 
     meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+    ckpt_arch_version = meta_payload.get("arch_version")
+    if ckpt_arch_version != ARCH_VERSION:
+        raise ValueError(
+            f"Incompatible checkpoint arch_version: expected {ARCH_VERSION}, "
+            f"got {ckpt_arch_version!r} in {in_dir}"
+        )
     restored_params = serialization.from_bytes(target_params, params_path.read_bytes())
     restored_params = _cast_to_target_dtypes(restored_params, target_params)
 
@@ -126,9 +134,11 @@ def save_actor_weights(
     _atomic_write_bytes(out_path, serialization.to_bytes(actor_params))
     if metadata is not None:
         meta_path = out_path.with_suffix(out_path.suffix + ".json")
+        actor_meta = dict(metadata)
+        actor_meta.setdefault("arch_version", ARCH_VERSION)
         _atomic_write_bytes(
             meta_path,
-            json.dumps(metadata, indent=2, sort_keys=True).encode("utf-8"),
+            json.dumps(actor_meta, indent=2, sort_keys=True).encode("utf-8"),
         )
     return out_path
 
@@ -136,5 +146,13 @@ def save_actor_weights(
 def load_actor_weights(path: str | Path, target_actor_params: Any) -> Any:
     """Load standalone actor parameters matching target_actor_params PyTree structure."""
     in_path = Path(path)
+    meta_path = in_path.with_suffix(in_path.suffix + ".json")
+    if meta_path.exists():
+        meta_payload = json.loads(meta_path.read_text(encoding="utf-8"))
+        if "arch_version" in meta_payload and meta_payload["arch_version"] != ARCH_VERSION:
+            raise ValueError(
+                f"Incompatible actor weights arch_version: expected {ARCH_VERSION}, "
+                f"got {meta_payload['arch_version']!r} in {in_path}"
+            )
     restored = serialization.from_bytes(target_actor_params, in_path.read_bytes())
     return _cast_to_target_dtypes(restored, target_actor_params)
