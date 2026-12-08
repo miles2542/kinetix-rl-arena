@@ -1,0 +1,469 @@
+"""End-to-end JIT Recurrent PPO with TPU FP32 guard and jax.shard_map multi-device sync."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, NamedTuple
+
+import jax
+import jax.numpy as jnp
+import optax
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+from kinetix.rl.checkpoint import configure_jax_fp32
+from kinetix.rl.networks import (
+    EntityAttentionActor,
+    NetworkConfig,
+    PrivilegedCTDECritic,
+    RLParams,
+    evaluate_actions,
+    init_rl_params,
+)
+from kinetix.rl.rollout import (
+    OpponentPolicyFn,
+    RolloutBatch,
+    RolloutCarry,
+    Transition,
+    collect_rollout,
+)
+from kinetix.sim.config import MAX_FIGHTERS, EnvConfig
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    """Hyperparameters for sequence-chunked Recurrent PPO."""
+
+    num_envs: int = 16
+    rollout_len: int = 64
+    num_minibatches: int = 4
+    num_epochs: int = 4
+    gamma: float = 0.99
+    gae_lambda: float = 0.95
+    clip_eps: float = 0.2
+    vf_clip_eps: float = 0.2
+    vf_coef: float = 0.5
+    ent_coef: float = 0.01
+    max_grad_norm: float = 0.5
+    learning_rate: float = 3e-4
+    adam_eps: float = 1e-5
+    use_team_symmetry: bool = True
+    train_both_teams: bool = False
+
+
+class TrainState(NamedTuple):
+    """Master FP32 parameters, Optax optimizer state, and update counter."""
+
+    params: RLParams
+    opt_state: optax.OptState
+    step: jnp.ndarray  # int32 scalar
+
+
+def build_optimizer(config: PPOConfig) -> optax.GradientTransformation:
+    """Build FP32 gradient-clipped Adam optimizer."""
+    return optax.chain(
+        optax.clip_by_global_norm(config.max_grad_norm),
+        optax.adam(learning_rate=config.learning_rate, eps=config.adam_eps),
+    )
+
+
+def create_train_state(
+    rng_key: jnp.ndarray,
+    net_config: NetworkConfig = NetworkConfig(),
+    ppo_config: PPOConfig = PPOConfig(),
+) -> tuple[TrainState, optax.GradientTransformation]:
+    """Configure JAX FP32 guard and initialize TrainState + Optax optimizer."""
+    configure_jax_fp32()
+    params = init_rl_params(rng_key, net_config)
+    tx = build_optimizer(ppo_config)
+    opt_state = tx.init(params)
+    state = TrainState(params=params, opt_state=opt_state, step=jnp.int32(0))
+    return state, tx
+
+
+def compute_gae(
+    rewards: jnp.ndarray,
+    values: jnp.ndarray,
+    dones: jnp.ndarray,
+    last_values: jnp.ndarray,
+    gamma: float = 0.99,
+    gae_lambda: float = 0.95,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Compute Generalized Advantage Estimation strictly in float32.
+
+    Args:
+        rewards: float32[T, ...]
+        values: float32[T, ...]
+        dones: bool[T, ...] (broadcastable to rewards)
+        last_values: float32[...] (matching rewards[0].shape)
+    Returns:
+        advantages: float32[T, ...]
+        returns: float32[T, ...]
+    """
+    rewards = rewards.astype(jnp.float32)
+    values = values.astype(jnp.float32)
+    last_values = last_values.astype(jnp.float32)
+    dones_f = dones.astype(jnp.float32)
+    while dones_f.ndim < rewards.ndim:
+        dones_f = dones_f[..., None]
+
+    gamma_f = jnp.float32(gamma)
+    lam_f = jnp.float32(gae_lambda)
+
+    def _step(carry, xs):
+        next_gae, next_val = carry
+        rew_t, val_t, done_t = xs
+        nonterminal = jnp.float32(1.0) - done_t
+        delta = rew_t + gamma_f * next_val * nonterminal - val_t
+        gae = delta + gamma_f * lam_f * nonterminal * next_gae
+        return (gae, val_t), gae
+
+    init_gae = jnp.zeros_like(last_values, dtype=jnp.float32)
+    _, advantages = jax.lax.scan(
+        _step,
+        (init_gae, last_values),
+        (rewards, values, dones_f),
+        reverse=True,
+    )
+    returns = (advantages + values).astype(jnp.float32)
+    return advantages.astype(jnp.float32), returns
+
+
+def _compute_batch_targets(
+    batch: RolloutBatch,
+    ppo_config: PPOConfig,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Compute per-fighter advantages (T, N, 4) and per-team critic returns (T, N, 2)."""
+    tr = batch.transitions
+    # Team-averaged rewards (T, N, 2) so 1v1 and 2v2 share identical value scale
+    t0_m = (tr.active_mask & (tr.team_id == 0)).astype(jnp.float32)
+    t1_m = (tr.active_mask & (tr.team_id == 1)).astype(jnp.float32)
+    r0 = jnp.sum(tr.rewards * t0_m, axis=-1) / jnp.maximum(jnp.sum(t0_m, axis=-1), 1.0)
+    r1 = jnp.sum(tr.rewards * t1_m, axis=-1) / jnp.maximum(jnp.sum(t1_m, axis=-1), 1.0)
+    team_rewards = jnp.stack([r0, r1], axis=-1).astype(jnp.float32)  # (T, N, 2)
+
+    _, team_returns = compute_gae(
+        rewards=team_rewards,
+        values=tr.values,
+        dones=tr.done,
+        last_values=batch.last_values,
+        gamma=ppo_config.gamma,
+        gae_lambda=ppo_config.gae_lambda,
+    )
+
+    # Index team values per fighter slot (T, N, 4) for per-fighter GAE
+    slot_team = jnp.clip(tr.team_id.astype(jnp.int32), 0, 1)  # (T, N, 4)
+    fighter_values = jnp.take_along_axis(tr.values, slot_team, axis=-1)  # (T, N, 4)
+    last_slot_team = slot_team[-1]  # (N, 4) — fighter teams are fixed (0, 0, 1, 1)
+    last_fighter_values = jnp.take_along_axis(batch.last_values, last_slot_team, axis=-1)  # (N, 4)
+
+    fighter_adv, _ = compute_gae(
+        rewards=tr.rewards,
+        values=fighter_values,
+        dones=tr.done,
+        last_values=last_fighter_values,
+        gamma=ppo_config.gamma,
+        gae_lambda=ppo_config.gae_lambda,
+    )
+    return fighter_adv, team_returns
+
+
+def _ppo_minibatch_loss(
+    params: RLParams,
+    mb_transitions: Transition,
+    mb_init_actor_carry: jnp.ndarray,
+    mb_init_critic_carry: jnp.ndarray,
+    mb_fighter_adv: jnp.ndarray,
+    mb_team_returns: jnp.ndarray,
+    *,
+    net_config: NetworkConfig,
+    ppo_config: PPOConfig,
+) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
+    """Sequence-preserving recurrent PPO loss over a minibatch of shape (T, M, ...)."""
+    actor = EntityAttentionActor(config=net_config)
+    critic = PrivilegedCTDECritic(config=net_config)
+    mb_size = mb_init_critic_carry.shape[0]
+
+    def _recompute_step(carries, t_slice):
+        a_carry, c_carry = carries
+        obs_t, cstate_t, amask_t, act_t, prev_done_t = t_slice
+
+        prev_done_f = jnp.broadcast_to(prev_done_t[:, None], (mb_size, MAX_FIGHTERS))
+        a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f)
+        new_lp, ent = evaluate_actions(a_out.logits, amask_t, act_t)
+        new_val, new_c_carry = critic.apply(params.critic, cstate_t, c_carry, prev_done_t)
+        return (a_out.carry, new_c_carry), (new_lp, ent, new_val)
+
+    _, (new_log_probs, entropies, new_values) = jax.lax.scan(
+        _recompute_step,
+        (mb_init_actor_carry, mb_init_critic_carry),
+        (
+            mb_transitions.obs,
+            mb_transitions.critic_state,
+            mb_transitions.action_mask,
+            mb_transitions.action,
+            mb_transitions.prev_done,
+        ),
+    )
+
+    mask_f = mb_transitions.learner_mask.astype(jnp.float32)  # (T, M, 4)
+    denom = jnp.maximum(jnp.sum(mask_f), jnp.float32(1.0))
+
+    # Masked advantage normalization in FP32
+    adv_mean = jnp.sum(mb_fighter_adv * mask_f) / denom
+    adv_var = jnp.sum(((mb_fighter_adv - adv_mean) ** 2) * mask_f) / denom
+    norm_adv = (mb_fighter_adv - adv_mean) / jnp.sqrt(adv_var + jnp.float32(1e-8))
+
+    log_ratio = jnp.clip(new_log_probs - mb_transitions.log_prob, -20.0, 20.0)
+    ratio = jnp.exp(log_ratio)
+
+    pg_loss1 = -norm_adv * ratio
+    pg_loss2 = -norm_adv * jnp.clip(
+        ratio, 1.0 - ppo_config.clip_eps, 1.0 + ppo_config.clip_eps
+    )
+    policy_loss = jnp.sum(jnp.maximum(pg_loss1, pg_loss2) * mask_f) / denom
+    entropy_mean = jnp.sum(entropies * mask_f) / denom
+
+    # Clipped FP32 Value Loss over per-team values (T, M, 2)
+    old_values = mb_transitions.values.astype(jnp.float32)
+    new_values = new_values.astype(jnp.float32)
+    v_clipped = old_values + jnp.clip(
+        new_values - old_values, -ppo_config.vf_clip_eps, ppo_config.vf_clip_eps
+    )
+    vf_unclipped = (new_values - mb_team_returns) ** 2
+    vf_clipped = (v_clipped - mb_team_returns) ** 2
+    value_loss = jnp.float32(0.5) * jnp.mean(jnp.maximum(vf_unclipped, vf_clipped))
+
+    total_loss = (
+        policy_loss
+        + jnp.float32(ppo_config.vf_coef) * value_loss
+        - jnp.float32(ppo_config.ent_coef) * entropy_mean
+    ).astype(jnp.float32)
+
+    approx_kl = jnp.sum(((ratio - 1.0) - log_ratio) * mask_f) / denom
+    clip_frac = (
+        jnp.sum((jnp.abs(ratio - 1.0) > ppo_config.clip_eps).astype(jnp.float32) * mask_f) / denom
+    )
+
+    metrics = {
+        "total_loss": total_loss,
+        "policy_loss": policy_loss,
+        "value_loss": value_loss,
+        "entropy": entropy_mean,
+        "approx_kl": approx_kl,
+        "clip_frac": clip_frac,
+    }
+    return total_loss, metrics
+
+
+def _ppo_update_epochs(
+    train_state: TrainState,
+    batch: RolloutBatch,
+    rng_key: jnp.ndarray,
+    *,
+    net_config: NetworkConfig,
+    ppo_config: PPOConfig,
+    tx: optax.GradientTransformation,
+    axis_name: str | None = None,
+) -> tuple[TrainState, dict[str, jnp.ndarray]]:
+    """Run num_epochs of sequence-chunked minibatch PPO updates (with optional pmean)."""
+    fighter_adv, team_returns = _compute_batch_targets(batch, ppo_config)
+    num_envs = batch.init_critic_carry.shape[0]
+    num_mb = ppo_config.num_minibatches
+    if num_envs % num_mb != 0:
+        raise ValueError(f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_mb})")
+    mb_size = num_envs // num_mb
+
+    grad_fn = jax.value_and_grad(_ppo_minibatch_loss, has_aux=True)
+
+    def _epoch_step(carry, epoch_key):
+        ts = carry
+        perm = jax.random.permutation(epoch_key, num_envs)
+        mb_indices = perm.reshape((num_mb, mb_size))
+
+        def _mb_step(ts_inner, idx):
+            mb_tr = jax.tree.map(lambda x: x[:, idx], batch.transitions)
+            mb_a_c = batch.init_actor_carry[idx]
+            mb_c_c = batch.init_critic_carry[idx]
+            mb_adv = fighter_adv[:, idx]
+            mb_ret = team_returns[:, idx]
+
+            (_, metrics), grads = grad_fn(
+                ts_inner.params,
+                mb_tr,
+                mb_a_c,
+                mb_c_c,
+                mb_adv,
+                mb_ret,
+                net_config=net_config,
+                ppo_config=ppo_config,
+            )
+            if axis_name is not None:
+                grads = jax.lax.pmean(grads, axis_name=axis_name)
+                metrics = jax.lax.pmean(metrics, axis_name=axis_name)
+
+            updates, new_opt_state = tx.update(grads, ts_inner.opt_state, ts_inner.params)
+            new_params = optax.apply_updates(ts_inner.params, updates)
+            new_ts = TrainState(
+                params=new_params,
+                opt_state=new_opt_state,
+                step=ts_inner.step + jnp.int32(1),
+            )
+            return new_ts, metrics
+
+        ts_out, mb_metrics = jax.lax.scan(_mb_step, ts, mb_indices)
+        return ts_out, mb_metrics
+
+    epoch_keys = jax.random.split(rng_key, ppo_config.num_epochs)
+    final_ts, all_metrics = jax.lax.scan(_epoch_step, train_state, epoch_keys)
+    mean_metrics = jax.tree.map(lambda x: jnp.mean(x).astype(jnp.float32), all_metrics)
+
+    # Append rollout reward and win-rate diagnostics
+    tr = batch.transitions
+    l_mask = tr.learner_mask.astype(jnp.float32)
+    mean_step_rew = jnp.sum(tr.rewards * l_mask) / jnp.maximum(jnp.sum(l_mask), jnp.float32(1.0))
+    done_f = tr.done.astype(jnp.float32)
+    ep_count = jnp.sum(done_f)
+    learner_wins = jnp.sum(done_f * (tr.winner_team == tr.learner_team).astype(jnp.float32))
+    win_rate = learner_wins / jnp.maximum(ep_count, jnp.float32(1.0))
+
+    if axis_name is not None:
+        mean_step_rew = jax.lax.pmean(mean_step_rew, axis_name=axis_name)
+        ep_count = jax.lax.psum(ep_count, axis_name=axis_name)
+        learner_wins = jax.lax.psum(learner_wins, axis_name=axis_name)
+        win_rate = learner_wins / jnp.maximum(ep_count, jnp.float32(1.0))
+
+    mean_metrics["mean_step_reward"] = mean_step_rew
+    mean_metrics["episodes_finished"] = ep_count
+    mean_metrics["win_rate"] = win_rate
+    return final_ts, mean_metrics
+
+
+def make_ppo_train_step(
+    *,
+    net_config: NetworkConfig,
+    ppo_config: PPOConfig,
+    env_config: EnvConfig,
+    tx: optax.GradientTransformation,
+    active_mask: jnp.ndarray | None = None,
+    fixed_element_masks: jnp.ndarray | None = None,
+    opponent_policy_fn: OpponentPolicyFn | None = None,
+):
+    """Build a single-device @jax.jit PPO train step taking (train_state, rollout_carry, opponent_params)."""
+
+    @jax.jit
+    def _train_step(
+        train_state: TrainState,
+        rollout_carry: RolloutCarry,
+        opponent_params: Any,
+    ) -> tuple[TrainState, RolloutCarry, dict[str, jnp.ndarray]]:
+        new_carry, batch = collect_rollout(
+            rollout_carry,
+            train_state.params,
+            opponent_params,
+            rollout_len=ppo_config.rollout_len,
+            net_config=net_config,
+            env_config=env_config,
+            active_mask=active_mask,
+            fixed_element_masks=fixed_element_masks,
+            use_team_symmetry=ppo_config.use_team_symmetry,
+            train_both_teams=ppo_config.train_both_teams,
+            opponent_policy_fn=opponent_policy_fn,
+        )
+        k_upd, k_next = jax.random.split(new_carry.rng_key)
+        new_carry = new_carry._replace(rng_key=k_next)
+        new_ts, metrics = _ppo_update_epochs(
+            train_state,
+            batch,
+            k_upd,
+            net_config=net_config,
+            ppo_config=ppo_config,
+            tx=tx,
+            axis_name=None,
+        )
+        return new_ts, new_carry, metrics
+
+    return _train_step
+
+
+def create_device_mesh(devices: list[Any] | None = None) -> Mesh:
+    """Create a 1D ('devices',) Mesh over all visible JAX devices (e.g., 8 TPU v5e chips)."""
+    devs = jax.devices() if devices is None else list(devices)
+    return Mesh(devs, ("devices",))
+
+
+def replicate_pytree(tree: Any, mesh: Mesh) -> Any:
+    """Place a PyTree replicated across all devices in mesh."""
+    sharding = NamedSharding(mesh, P())
+    return jax.device_put(tree, sharding)
+
+
+def shard_rollout_carry(carry: RolloutCarry, mesh: Mesh) -> RolloutCarry:
+    """Shard a RolloutCarry with leading axis (num_devices, envs_per_device, ...) across mesh."""
+    sharding = NamedSharding(mesh, P("devices"))
+    return jax.device_put(carry, sharding)
+
+
+def make_sharded_train_step(
+    mesh: Mesh,
+    *,
+    net_config: NetworkConfig,
+    ppo_config: PPOConfig,
+    env_config: EnvConfig,
+    tx: optax.GradientTransformation,
+    active_mask: jnp.ndarray | None = None,
+    fixed_element_masks: jnp.ndarray | None = None,
+    opponent_policy_fn: OpponentPolicyFn | None = None,
+):
+    """Build a JIT-compiled jax.shard_map PPO step with pmean gradient/metric sync across ('devices',).
+
+    Expected sharding:
+      - train_state: replicated P()
+      - rollout_carry: leading axis (num_devices, envs_per_device, ...) sharded with P("devices")
+      - opponent_params: replicated P()
+    """
+
+    def _per_device_step(
+        train_state: TrainState,
+        rollout_carry_sharded: RolloutCarry,
+        opponent_params: Any,
+    ) -> tuple[TrainState, RolloutCarry, dict[str, jnp.ndarray]]:
+        # Strip the size-1 per-device leading axis inside shard_map
+        local_carry = jax.tree.map(lambda x: jnp.squeeze(x, axis=0), rollout_carry_sharded)
+
+        new_local_carry, batch = collect_rollout(
+            local_carry,
+            train_state.params,
+            opponent_params,
+            rollout_len=ppo_config.rollout_len,
+            net_config=net_config,
+            env_config=env_config,
+            active_mask=active_mask,
+            fixed_element_masks=fixed_element_masks,
+            use_team_symmetry=ppo_config.use_team_symmetry,
+            train_both_teams=ppo_config.train_both_teams,
+            opponent_policy_fn=opponent_policy_fn,
+        )
+        k_upd, k_next = jax.random.split(new_local_carry.rng_key)
+        new_local_carry = new_local_carry._replace(rng_key=k_next)
+
+        # Keep epoch shuffle keys synchronized per-device (distinct per-device keys are fine since grads are pmeaned)
+        new_ts, metrics = _ppo_update_epochs(
+            train_state,
+            batch,
+            k_upd,
+            net_config=net_config,
+            ppo_config=ppo_config,
+            tx=tx,
+            axis_name="devices",
+        )
+        new_carry_sharded = jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), new_local_carry)
+        return new_ts, new_carry_sharded, metrics
+
+    sharded_fn = jax.shard_map(
+        _per_device_step,
+        mesh=mesh,
+        in_specs=(P(), P("devices"), P()),
+        out_specs=(P(), P("devices"), P()),
+        check_vma=False,
+    )
+    return jax.jit(sharded_fn)
