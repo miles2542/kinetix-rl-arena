@@ -34,6 +34,7 @@ from kinetix.sim.config import (
     EVENT_FEINT_CANCEL,
     EVENT_GUARD_BLOCK,
     EVENT_HIT,
+    EVENT_KO,
     EVENT_REACTION,
     EVENT_SHRINE_CAPTURE,
     MAX_FIGHTERS,
@@ -218,6 +219,9 @@ class BehavioralMetrics:
     median_time_to_first_damage_ticks: float
     shrine_contest_rate: float
     num_matches: int
+    mean_match_duration_ticks: float = 0.0
+    ko_rate: float = 0.0
+    timeout_rate: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -239,6 +243,9 @@ class BehavioralMetrics:
             "median_time_to_first_damage_ticks": float(self.median_time_to_first_damage_ticks),
             "shrine_contest_rate": float(self.shrine_contest_rate),
             "num_matches": int(self.num_matches),
+            "mean_match_duration_ticks": float(self.mean_match_duration_ticks),
+            "ko_rate": float(self.ko_rate),
+            "timeout_rate": float(self.timeout_rate),
         }
 
 
@@ -275,7 +282,9 @@ def compute_behavioral_metrics_from_traces(
     shrine_active: np.ndarray | None = None,
     shrine_progress: np.ndarray | None = None,
     shrine_contested: np.ndarray | None = None,
+    any_fighter_dead: np.ndarray | None = None,
     max_ticks: int | None = None,
+    fighter_mask: np.ndarray | None = None,
 ) -> BehavioralMetrics:
     """Compute BehavioralMetrics deterministically from batched match trace arrays.
 
@@ -316,6 +325,11 @@ def compute_behavioral_metrics_from_traces(
 
     # 1. Per-verb conditional usage, dead-slot rate, and ability entropy (verbs 1..15)
     slot_active = valid_tick_b[:, :, None] & active_alive_b  # (M, T, 4)
+    if fighter_mask is not None:
+        fm_b = np.asarray(fighter_mask, dtype=bool)
+        if fm_b.ndim == 2:
+            fm_b = fm_b[:, None, :]
+        slot_active = slot_active & fm_b
     avail_mask = slot_active[:, :, :, None] & verb_mask_b[:, :, :, 1:NUM_VERBS]  # (M, T, 4, 15)
     used_mask = avail_mask & (actions_verb_i[:, :, :, None] == np.arange(1, NUM_VERBS)[None, None, None, :])
     avail_counts = np.sum(avail_mask, axis=(0, 1, 2), dtype=np.int64)
@@ -445,6 +459,19 @@ def compute_behavioral_metrics_from_traces(
 
     shrine_contest_rate = float(np.mean(shrine_hit_match)) if m_count > 0 else 0.0
 
+    # 6. Match duration, KO rate, and timeout rate
+    match_durations = np.sum(valid_tick_b, axis=1).astype(np.float64)
+    ko_by_event = np.any(ev_valid & (ev_type == EVENT_KO), axis=(1, 2))
+    if any_fighter_dead is not None:
+        ko_by_dead = np.any(np.asarray(any_fighter_dead, dtype=bool) & valid_tick_b, axis=1)
+        is_ko = ko_by_dead | ko_by_event
+    else:
+        is_ko = ko_by_event
+    is_timeout = (~is_ko) & (match_durations >= float(t_cap))
+    mean_match_duration_ticks = float(np.mean(match_durations)) if m_count > 0 else 0.0
+    ko_rate = float(np.mean(is_ko)) if m_count > 0 else 0.0
+    timeout_rate = float(np.mean(is_timeout)) if m_count > 0 else 0.0
+
     return BehavioralMetrics(
         ability_entropy_nats=entropy_nats,
         ability_entropy_norm=entropy_norm,
@@ -462,11 +489,53 @@ def compute_behavioral_metrics_from_traces(
         median_time_to_first_damage_ticks=median_ttfd,
         shrine_contest_rate=shrine_contest_rate,
         num_matches=m_count,
+        mean_match_duration_ticks=mean_match_duration_ticks,
+        ko_rate=ko_rate,
+        timeout_rate=timeout_rate,
     )
 
 
 def _merge_behavioral_traces(traces: list[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
     return {k: np.concatenate([t[k] for t in traces], axis=0) for k in traces[0]}
+
+
+def _build_tick_trace(
+    st: EnvState,
+    next_st: EnvState,
+    amask: ActionMask,
+    action: Action,
+    info: Any,
+    valid_tick: jnp.ndarray,
+    shrine_xy: jnp.ndarray,
+) -> dict[str, jnp.ndarray]:
+    hp_dropped = valid_tick & jnp.any(
+        st.fighters.active & ((st.fighters.hp - next_st.fighters.hp) > 1e-5),
+        axis=-1,
+    )
+    any_fighter_dead = valid_tick & jnp.any(
+        next_st.fighters.active & ((~next_st.fighters.alive) | (next_st.fighters.hp <= 0.0)),
+        axis=-1,
+    )
+    dist_shrine = safe_norm(st.fighters.pos[:, :, :2] - shrine_xy[None, None, :], axis=-1)
+    on_shrine = st.fighters.active & st.fighters.alive & (dist_shrine <= SHRINE_RADIUS)
+    t0_on = jnp.any(on_shrine & (st.fighters.team == 0), axis=-1)
+    t1_on = jnp.any(on_shrine & (st.fighters.team == 1), axis=-1)
+    return {
+        "valid_tick": valid_tick,
+        "active_alive": st.fighters.active & st.fighters.alive,
+        "verb_mask": amask.verb,
+        "actions_verb": action.verb,
+        "event_valid": info.events.valid,
+        "event_type": info.events.event_type,
+        "event_src": info.events.src,
+        "event_dst": info.events.dst,
+        "event_reaction_id": info.events.reaction_id,
+        "hp_dropped": hp_dropped,
+        "any_fighter_dead": any_fighter_dead,
+        "shrine_active": st.objectives.shrine_active,
+        "shrine_progress": st.objectives.shrine_progress,
+        "shrine_contested": t0_on & t1_on,
+    }
 
 
 @lru_cache(maxsize=32)
@@ -520,10 +589,6 @@ def _get_actor_vs_actor_jit(
 
             valid_tick = ~match_done
             new_match_done = match_done | step_done
-            hp_dropped = valid_tick & jnp.any(
-                st.fighters.active & ((st.fighters.hp - next_st.fighters.hp) > 1e-5),
-                axis=-1,
-            )
 
             # Freeze state once match_done so post-done ticks do not mutate winner_team
             def _freeze(new_leaf, old_leaf):
@@ -531,28 +596,9 @@ def _get_actor_vs_actor_jit(
                 return jnp.where(valid_tick.reshape(shape), new_leaf, old_leaf)
 
             frozen_next_st = jax.tree.map(_freeze, next_st, st)
-
-            # Shrine contest check on pre-step fighters
-            dist_shrine = safe_norm(st.fighters.pos[:, :, :2] - shrine_xy[None, None, :], axis=-1)
-            on_shrine = st.fighters.active & st.fighters.alive & (dist_shrine <= SHRINE_RADIUS)
-            t0_on = jnp.any(on_shrine & (st.fighters.team == 0), axis=-1)
-            t1_on = jnp.any(on_shrine & (st.fighters.team == 1), axis=-1)
-
-            tick_trace = {
-                "valid_tick": valid_tick,
-                "active_alive": st.fighters.active & st.fighters.alive,
-                "verb_mask": amask.verb,
-                "actions_verb": action.verb,
-                "event_valid": info.events.valid,
-                "event_type": info.events.event_type,
-                "event_src": info.events.src,
-                "event_dst": info.events.dst,
-                "event_reaction_id": info.events.reaction_id,
-                "hp_dropped": hp_dropped,
-                "shrine_active": st.objectives.shrine_active,
-                "shrine_progress": st.objectives.shrine_progress,
-                "shrine_contested": t0_on & t1_on,
-            }
+            tick_trace = _build_tick_trace(
+                st, next_st, amask, action, info, valid_tick, shrine_xy
+            )
             return (frozen_next_st, out0.carry, out1.carry, new_match_done, key), tick_trace
 
         (final_st, _, _, _, _), traces = jax.lax.scan(
@@ -601,10 +647,12 @@ def _get_actor_vs_policy_fn_jit(
     max_ticks: int,
     active_mask_tuple: tuple[bool, ...],
     policy_fn: OpponentPolicyFn,
+    return_traces: bool = False,
 ):
     """Build and cache a static-shape JIT runner for actor-vs-policy_fn rollouts."""
     actor = EntityAttentionActor(config=net_config)
     active_mask = jnp.array(active_mask_tuple, dtype=jnp.bool_)
+    shrine_xy = jnp.asarray(SHRINE_POS, dtype=jnp.float32)
 
     @jax.jit
     def _run_jit(
@@ -639,7 +687,7 @@ def _get_actor_vs_policy_fn_jit(
             is_actor = st.fighters.team == actor_team_id
             action = jax.tree.map(lambda a, b: jnp.where(is_actor, a, b), act_a, act_opp)
 
-            next_st, _rew, step_done, _info = jax.vmap(step, in_axes=(0, 0, None))(
+            next_st, _rew, step_done, info = jax.vmap(step, in_axes=(0, 0, None))(
                 st, action, env_config
             )
             valid_tick = ~match_done
@@ -650,14 +698,21 @@ def _get_actor_vs_policy_fn_jit(
                 return jnp.where(valid_tick.reshape(shape), new_leaf, old_leaf)
 
             frozen_next_st = jax.tree.map(_freeze, next_st, st)
-            return (frozen_next_st, out_a.carry, new_match_done, key), None
+            tick_out = (
+                _build_tick_trace(st, next_st, amask, action, info, valid_tick, shrine_xy)
+                if return_traces
+                else None
+            )
+            return (frozen_next_st, out_a.carry, new_match_done, key), tick_out
 
-        (final_st, _, _, _), _ = jax.lax.scan(
+        (final_st, _, _, _), traces = jax.lax.scan(
             _scan_step,
             (init_state, c_actor, jnp.zeros((batch_n,), dtype=jnp.bool_), k_scan),
             None,
             length=max_ticks,
         )
+        if return_traces:
+            return final_st.winner_team, traces
         return final_st.winner_team
 
     return _run_jit
@@ -684,6 +739,102 @@ def _run_batch_rollouts_actor_vs_policy_fn(
         jax.random.PRNGKey(seed),
     )
     return np.asarray(winners, dtype=np.int32)
+
+
+def evaluate_specialist_vs_dummy(
+    actor_params: Any,
+    policy_fn: OpponentPolicyFn,
+    *,
+    specialist_mask: int,
+    net_config: NetworkConfig = NetworkConfig(),
+    env_config: EnvConfig | None = None,
+    matches_per_opponent: int = 16,
+    max_ticks: int = MAX_TICKS,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Evaluate a specialist against a policy_fn across {1, 2, 4, 8} and compute behavioral metrics."""
+    configure_jax_fp32()
+    if env_config is None:
+        env_config = default_config()
+    if not (1 <= specialist_mask <= 15):
+        raise ValueError(f"specialist_mask must be in 1..15, got {specialist_mask}")
+    if matches_per_opponent < 1:
+        raise ValueError(f"matches_per_opponent must be >= 1, got {matches_per_opponent}")
+
+    p_actor = _extract_actor_params(actor_params)
+    run_jit = _get_actor_vs_policy_fn_jit(
+        net_config, max_ticks, _1V1_ACTIVE_MASK, policy_fn, return_traces=True
+    )
+
+    opp_masks = (1, 2, 4, 8)
+    n_t0 = (matches_per_opponent + 1) // 2
+    n_t1 = matches_per_opponent - n_t0
+
+    per_opp_wr: dict[str, float] = {}
+    all_traces: list[dict[str, np.ndarray]] = []
+    total_wins = 0.0
+    total_games = 0
+
+    for idx, opp_mask in enumerate(opp_masks):
+        opp_scores: list[float] = []
+        if n_t0 > 0:
+            em0 = jnp.broadcast_to(
+                make_element_masks_1v1(specialist_mask, opp_mask)[None, :, :],
+                (n_t0, MAX_FIGHTERS, 4),
+            )
+            w0, tr0 = run_jit(
+                p_actor, jnp.int32(0), env_config, em0, jax.random.PRNGKey(seed + idx * 101 + 1)
+            )
+            tr0_np = {k: np.swapaxes(np.asarray(v), 0, 1) for k, v in tr0.items()}
+            tr0_np["team_id"] = np.broadcast_to(
+                np.array([0, 0, 1, 1], dtype=np.int32)[None, :], (n_t0, MAX_FIGHTERS)
+            )
+            tr0_np["element_mask"] = np.asarray(em0, dtype=bool)
+            tr0_np["fighter_mask"] = np.broadcast_to(
+                np.array([True, False, False, False], dtype=bool)[None, :], (n_t0, MAX_FIGHTERS)
+            )
+            all_traces.append(tr0_np)
+            for wt in np.asarray(w0, dtype=np.int32):
+                opp_scores.append(1.0 if int(wt) == 0 else (0.0 if int(wt) == 1 else 0.5))
+
+        if n_t1 > 0:
+            em1 = jnp.broadcast_to(
+                make_element_masks_1v1(opp_mask, specialist_mask)[None, :, :],
+                (n_t1, MAX_FIGHTERS, 4),
+            )
+            w1, tr1 = run_jit(
+                p_actor, jnp.int32(1), env_config, em1, jax.random.PRNGKey(seed + idx * 101 + 2)
+            )
+            tr1_np = {k: np.swapaxes(np.asarray(v), 0, 1) for k, v in tr1.items()}
+            tr1_np["team_id"] = np.broadcast_to(
+                np.array([0, 0, 1, 1], dtype=np.int32)[None, :], (n_t1, MAX_FIGHTERS)
+            )
+            tr1_np["element_mask"] = np.asarray(em1, dtype=bool)
+            tr1_np["fighter_mask"] = np.broadcast_to(
+                np.array([False, False, True, False], dtype=bool)[None, :], (n_t1, MAX_FIGHTERS)
+            )
+            all_traces.append(tr1_np)
+            for wt in np.asarray(w1, dtype=np.int32):
+                opp_scores.append(1.0 if int(wt) == 1 else (0.0 if int(wt) == 0 else 0.5))
+
+        w_sum = float(sum(opp_scores))
+        per_opp_wr[loadout_name(opp_mask)] = w_sum / float(matches_per_opponent)
+        total_wins += w_sum
+        total_games += matches_per_opponent
+
+    merged = _merge_behavioral_traces(all_traces)
+    behavioral = compute_behavioral_metrics_from_traces(**merged, max_ticks=max_ticks)
+    return {
+        "specialist_mask": int(specialist_mask),
+        "specialist_name": loadout_name(specialist_mask),
+        "total_matches": total_games,
+        "win_rate": total_wins / float(max(total_games, 1)),
+        "per_opponent_win_rate": per_opp_wr,
+        "per_verb_conditional_usage": {
+            int(k): float(v) for k, v in behavioral.per_verb_conditional_usage.items()
+        },
+        "behavioral": behavioral.to_dict(),
+    }
 
 
 @dataclass(frozen=True)
@@ -848,6 +999,7 @@ def evaluate_vs_anchors(
     max_ticks: int = MAX_TICKS,
     seed: int = 0,
     anchor_elos: dict[str, float] | None = None,
+    anchor_masks: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Evaluate actor_params against named anchors (actor PyTrees or OpponentPolicyFn callables)."""
     configure_jax_fp32()
@@ -858,6 +1010,7 @@ def evaluate_vs_anchors(
 
     p_actor = _extract_actor_params(actor_params)
     anchor_elo_map = anchor_elos or {}
+    anchor_mask_map = anchor_masks or {}
 
     per_anchor_wr: dict[str, float] = {}
     per_anchor_games: dict[str, int] = {}
@@ -877,8 +1030,16 @@ def evaluate_vs_anchors(
         is_fn = callable(anchor)
 
         scores: list[float] = []
+        fixed_mask = anchor_mask_map.get(name)
+        fixed_vec = (
+            jnp.array([(int(fixed_mask) >> b) & 1 for b in range(4)], dtype=jnp.bool_)
+            if fixed_mask is not None
+            else None
+        )
         if n_t0 > 0:
             em0 = elem_masks[:n_t0]
+            if fixed_vec is not None:
+                em0 = em0.at[:, 2, :].set(fixed_vec)
             if is_fn:
                 w0 = _run_batch_rollouts_actor_vs_policy_fn(
                     p_actor,
@@ -905,6 +1066,8 @@ def evaluate_vs_anchors(
 
         if n_t1 > 0:
             em1 = elem_masks[n_t0:]
+            if fixed_vec is not None:
+                em1 = em1.at[:, 0, :].set(fixed_vec)
             if is_fn:
                 w1 = _run_batch_rollouts_actor_vs_policy_fn(
                     p_actor,

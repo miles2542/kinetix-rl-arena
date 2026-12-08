@@ -29,7 +29,7 @@ from kinetix.rl.rollout import (
     scatter_team_slots,
     slots_per_team_from_active_mask,
 )
-from kinetix.sim.config import MAX_FIGHTERS, EnvConfig
+from kinetix.sim.config import MAX_FIGHTERS, EnvConfig, bool4_to_mask_int
 from kinetix.sim.env import reset, step
 from kinetix.sim.obs import build_actor_observation, build_critic_state, get_action_mask
 
@@ -67,6 +67,8 @@ class LeaguePool:
     slot_roles: np.ndarray  # int32[K]
     valid_mask: np.ndarray  # bool[K]
     snapshot_ids: tuple[str, ...]  # length K
+    anchor_mask: np.ndarray | None = None  # bool[K], frozen anchor slots never evicted
+    slot_steps: np.ndarray | None = None  # int64[K], monotonic insertion order for FIFO eviction
 
 
 def stack_actor_params(params_list: list[Any], pool_size: int) -> Any:
@@ -86,6 +88,7 @@ def init_league_pool(
     pool_size: int = 16,
     *,
     initial_id: str = "init",
+    initial_is_anchor: bool = False,
 ) -> LeaguePool:
     """Initialize a fixed-capacity LeaguePool seeded with initial_actor_params in slot 0."""
     actor_params = stack_actor_params([initial_actor_params], pool_size)
@@ -93,6 +96,10 @@ def init_league_pool(
     slot_roles = np.full((pool_size,), SLOT_ROLE_PFSP, dtype=np.int32)
     valid_mask = np.zeros((pool_size,), dtype=bool)
     valid_mask[0] = True
+    anchor_mask = np.zeros((pool_size,), dtype=bool)
+    anchor_mask[0] = bool(initial_is_anchor)
+    slot_steps = np.zeros((pool_size,), dtype=np.int64)
+    slot_steps[0] = 1
     snapshot_ids = tuple([initial_id] + [f"pad_{i}" for i in range(1, pool_size)])
     return LeaguePool(
         actor_params=actor_params,
@@ -100,6 +107,68 @@ def init_league_pool(
         slot_roles=slot_roles,
         valid_mask=valid_mask,
         snapshot_ids=snapshot_ids,
+        anchor_mask=anchor_mask,
+        slot_steps=slot_steps,
+    )
+
+
+def insert_pool_snapshot(
+    pool: LeaguePool,
+    actor_params: Any,
+    snapshot_id: str,
+    *,
+    role: int = SLOT_ROLE_PFSP,
+    is_anchor: bool = False,
+    initial_win_rate: float = 0.5,
+) -> LeaguePool:
+    """Insert actor_params into the first free slot or evict the oldest non-anchor slot."""
+    pool_size = int(pool.valid_mask.shape[0])
+    anchor_mask = (
+        np.array(pool.anchor_mask, dtype=bool, copy=True)
+        if pool.anchor_mask is not None
+        else np.zeros((pool_size,), dtype=bool)
+    )
+    slot_steps = (
+        np.array(pool.slot_steps, dtype=np.int64, copy=True)
+        if pool.slot_steps is not None
+        else np.where(pool.valid_mask, np.arange(1, pool_size + 1, dtype=np.int64), 0)
+    )
+
+    free_slots = np.flatnonzero(~pool.valid_mask)
+    if len(free_slots) > 0:
+        idx = int(free_slots[0])
+    else:
+        replaceable = np.flatnonzero(~anchor_mask)
+        if len(replaceable) == 0:
+            return pool
+        idx = int(replaceable[int(np.argmin(slot_steps[replaceable]))])
+
+    new_actor_params = jax.tree.map(
+        lambda pool_leaf, new_leaf: pool_leaf.at[idx].set(
+            jnp.asarray(new_leaf, dtype=pool_leaf.dtype)
+        ),
+        pool.actor_params,
+        actor_params,
+    )
+    new_win_rates = np.array(pool.win_rates, dtype=np.float32, copy=True)
+    new_win_rates[idx] = np.float32(initial_win_rate)
+    new_slot_roles = np.array(pool.slot_roles, dtype=np.int32, copy=True)
+    new_slot_roles[idx] = np.int32(role)
+    new_valid_mask = np.array(pool.valid_mask, dtype=bool, copy=True)
+    new_valid_mask[idx] = True
+    anchor_mask[idx] = bool(is_anchor)
+    slot_steps[idx] = int(np.max(slot_steps)) + 1 if pool_size > 0 else 1
+    new_ids = list(pool.snapshot_ids)
+    new_ids[idx] = snapshot_id
+
+    return LeaguePool(
+        actor_params=new_actor_params,
+        win_rates=new_win_rates,
+        slot_roles=new_slot_roles,
+        valid_mask=new_valid_mask,
+        snapshot_ids=tuple(new_ids),
+        anchor_mask=anchor_mask,
+        slot_steps=slot_steps,
     )
 
 
@@ -234,7 +303,29 @@ def update_pool_winrates(
         slot_roles=pool.slot_roles,
         valid_mask=pool.valid_mask,
         snapshot_ids=pool.snapshot_ids,
+        anchor_mask=pool.anchor_mask,
+        slot_steps=pool.slot_steps,
     )
+
+
+def update_loadout_winrates(
+    loadout_winrates: np.ndarray,
+    loadout_wins: np.ndarray,
+    loadout_episodes: np.ndarray,
+    *,
+    ema_decay: float = 0.9,
+) -> np.ndarray:
+    """Return updated float32[15] EMA win rates for each loadout from completed episodes."""
+    new_wr = np.array(loadout_winrates, dtype=np.float32, copy=True)
+    wins = np.asarray(loadout_wins, dtype=np.float64)
+    eps = np.asarray(loadout_episodes, dtype=np.float64)
+    active = eps > 0.0
+    if np.any(active):
+        batch_wr = np.clip(wins[active] / eps[active], 0.0, 1.0)
+        new_wr[active] = (
+            ema_decay * new_wr[active].astype(np.float64) + (1.0 - ema_decay) * batch_wr
+        ).astype(np.float32)
+    return new_wr
 
 
 def compute_loadout_sampling_probs(
@@ -513,10 +604,12 @@ def collect_league_rollout(
         return act_k, out_k.carry
 
     def _scan_step(
-        scan_carry: tuple[RolloutCarry, jnp.ndarray, jnp.ndarray],
+        scan_carry: tuple[RolloutCarry, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray],
         _: None,
-    ) -> tuple[tuple[RolloutCarry, jnp.ndarray, jnp.ndarray], Transition]:
-        c, block_wins, block_episodes = scan_carry
+    ) -> tuple[
+        tuple[RolloutCarry, jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray], Transition
+    ]:
+        c, block_wins, block_episodes, loadout_wins, loadout_episodes = scan_carry
         k_act, k_opp, k_rst, k_elem, k_team, k_next = jax.random.split(c.rng_key, 6)
 
         obs = jax.vmap(build_actor_observation, in_axes=(0, None))(c.env_state, env_config)
@@ -620,6 +713,17 @@ def collect_league_rollout(
         next_block_wins = block_wins + jnp.sum(win_k, axis=1)
         next_block_episodes = block_episodes + jnp.sum(done_k, axis=1)
 
+        # Accumulate per-loadout (1..15) wins and episode counts for inverse-winrate sampling
+        learner_elem = gather_team_slots(
+            c.env_state.fighters.element_mask, c.learner_team, slots_per_team, slot_axis=1
+        )[:, 0, :]
+        loadout_idx = jnp.clip(bool4_to_mask_int(learner_elem) - 1, 0, _NUM_LOADOUTS - 1)
+        loadout_oh = jax.nn.one_hot(loadout_idx, _NUM_LOADOUTS, dtype=jnp.float32)
+        done_f = done.astype(jnp.float32)
+        win_f = (done & (next_state.winner_team == c.learner_team)).astype(jnp.float32)
+        next_loadout_wins = loadout_wins + jnp.sum(loadout_oh * win_f[:, None], axis=0)
+        next_loadout_episodes = loadout_episodes + jnp.sum(loadout_oh * done_f[:, None], axis=0)
+
         if use_team_symmetry:
             sampled_team = jax.random.randint(k_team, (num_envs,), 0, 2, dtype=jnp.int8)
             next_learner_team = jnp.where(done, sampled_team, c.learner_team)
@@ -648,13 +752,27 @@ def collect_league_rollout(
             learner_team=next_learner_team,
             rng_key=k_next,
         )
-        return (next_carry, next_block_wins, next_block_episodes), transition
+        return (
+            next_carry,
+            next_block_wins,
+            next_block_episodes,
+            next_loadout_wins,
+            next_loadout_episodes,
+        ), transition
 
     init_wins = jnp.zeros((num_blocks,), dtype=jnp.float32)
     init_episodes = jnp.zeros((num_blocks,), dtype=jnp.float32)
-    (final_carry, final_wins, final_episodes), transitions = jax.lax.scan(
+    init_loadout_wins = jnp.zeros((_NUM_LOADOUTS,), dtype=jnp.float32)
+    init_loadout_episodes = jnp.zeros((_NUM_LOADOUTS,), dtype=jnp.float32)
+    (
+        final_carry,
+        final_wins,
+        final_episodes,
+        final_loadout_wins,
+        final_loadout_episodes,
+    ), transitions = jax.lax.scan(
         _scan_step,
-        (carry, init_wins, init_episodes),
+        (carry, init_wins, init_episodes, init_loadout_wins, init_loadout_episodes),
         None,
         length=rollout_len,
     )
@@ -676,6 +794,8 @@ def collect_league_rollout(
     rollout_metrics = {
         "block_wins": final_wins,
         "block_episodes": final_episodes,
+        "loadout_wins": final_loadout_wins,
+        "loadout_episodes": final_loadout_episodes,
     }
     return final_carry, batch, rollout_metrics
 
@@ -732,6 +852,12 @@ def make_sharded_league_train_step(
         metrics["block_wins"] = jax.lax.psum(rollout_metrics["block_wins"], axis_name="devices")
         metrics["block_episodes"] = jax.lax.psum(
             rollout_metrics["block_episodes"], axis_name="devices"
+        )
+        metrics["loadout_wins"] = jax.lax.psum(
+            rollout_metrics["loadout_wins"], axis_name="devices"
+        )
+        metrics["loadout_episodes"] = jax.lax.psum(
+            rollout_metrics["loadout_episodes"], axis_name="devices"
         )
         new_carry_sharded = jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), new_local_carry)
         return new_ts, new_carry_sharded, metrics

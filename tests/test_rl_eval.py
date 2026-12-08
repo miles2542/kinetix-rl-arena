@@ -20,6 +20,7 @@ from kinetix.rl.eval import (
     compute_bradley_terry_elo,
     curate_top_drama_replays,
     evaluate_15x15_round_robin,
+    evaluate_specialist_vs_dummy,
     evaluate_vs_anchors,
     solve_nash_zero_sum,
 )
@@ -29,6 +30,7 @@ from kinetix.sim.config import (
     EVENT_FEINT_CANCEL,
     EVENT_GUARD_BLOCK,
     EVENT_HIT,
+    EVENT_KO,
     EVENT_REACTION,
     EVENT_SHRINE_CAPTURE,
     MAX_EVENTS_PER_TICK,
@@ -377,3 +379,49 @@ def test_hp_dropped_without_event_hit_captured_in_ttfd():
     metrics = compute_behavioral_metrics_from_traces(**tr, max_ticks=50)
     # First-damage ticks: [7, 15, 50] -> median = 15.0
     assert math.isclose(metrics.median_time_to_first_damage_ticks, 15.0, abs_tol=1e-9)
+
+
+def test_behavioral_metrics_duration_ko_and_timeout_rates():
+    # 3 matches, max_ticks=50:
+    # Match 0: KO at tick 20 (valid_tick[0, 21:] = False, EVENT_KO at tick 20) -> duration 21
+    # Match 1: Timeout at tick 50 (all 50 ticks valid, no KO) -> duration 50
+    # Match 2: KO on final tick 49 (all 50 ticks valid, any_fighter_dead at tick 49) -> duration 50
+    tr = _make_empty_traces(3, 50)
+    tr["valid_tick"][0, 21:] = False
+    tr["event_valid"][0, 20, 0] = True
+    tr["event_type"][0, 20, 0] = EVENT_KO
+    any_dead = np.zeros((3, 50), dtype=bool)
+    any_dead[2, 49] = True
+    tr["any_fighter_dead"] = any_dead
+
+    metrics = compute_behavioral_metrics_from_traces(**tr, max_ticks=50)
+    assert math.isclose(metrics.mean_match_duration_ticks, (21.0 + 50.0 + 50.0) / 3.0, abs_tol=1e-9)
+    assert math.isclose(metrics.ko_rate, 2.0 / 3.0, abs_tol=1e-9)
+    assert math.isclose(metrics.timeout_rate, 1.0 / 3.0, abs_tol=1e-9)
+
+    serialized = metrics.to_dict()
+    assert math.isclose(serialized["mean_match_duration_ticks"], metrics.mean_match_duration_ticks)
+    assert math.isclose(serialized["ko_rate"], metrics.ko_rate)
+    assert math.isclose(serialized["timeout_rate"], metrics.timeout_rate)
+
+
+def test_evaluate_specialist_vs_dummy_smoke():
+    net_cfg = NetworkConfig(d_model=16, num_heads=2, num_attn_layers=1, gru_hidden=16)
+    params = init_rl_params(jax.random.PRNGKey(5), net_cfg)
+    report = evaluate_specialist_vs_dummy(
+        params.actor,
+        dummy_bot_action,
+        specialist_mask=1,
+        net_config=net_cfg,
+        matches_per_opponent=2,
+        max_ticks=20,
+        seed=9,
+    )
+    assert report["specialist_mask"] == 1
+    assert report["total_matches"] == 8
+    assert 0.0 <= report["win_rate"] <= 1.0
+    assert len(report["per_opponent_win_rate"]) == 4
+    assert "mean_match_duration_ticks" in report["behavioral"]
+    assert "ko_rate" in report["behavioral"]
+    assert "timeout_rate" in report["behavioral"]
+    json.dumps(report)

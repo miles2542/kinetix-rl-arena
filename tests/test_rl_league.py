@@ -19,12 +19,14 @@ from kinetix.rl.league import (
     compute_pfsp_probs,
     gather_block_opponent_params,
     init_league_pool,
+    insert_pool_snapshot,
     make_sharded_block_reset,
     make_sharded_league_train_step,
     reset_switched_blocks,
     reset_switched_blocks_sharded,
     sample_league_element_masks,
     stack_actor_params,
+    update_loadout_winrates,
     update_pool_winrates,
 )
 from kinetix.rl.networks import NetworkConfig, init_rl_params
@@ -581,3 +583,41 @@ def test_collect_league_rollout_1v1_and_2v2_parity_and_zero_nans(is_2v2: bool) -
         assert jnp.all(jnp.isfinite(leaf))
     for v in metrics.values():
         assert jnp.all(jnp.isfinite(v))
+    assert metrics["loadout_wins"].shape == (15,)
+    assert metrics["loadout_episodes"].shape == (15,)
+
+
+def test_insert_pool_snapshot_preserves_anchors_and_evicts_oldest() -> None:
+    p0 = init_rl_params(jax.random.PRNGKey(0), TINY_NET).actor
+    p1 = init_rl_params(jax.random.PRNGKey(1), TINY_NET).actor
+    p2 = init_rl_params(jax.random.PRNGKey(2), TINY_NET).actor
+    p3 = init_rl_params(jax.random.PRNGKey(3), TINY_NET).actor
+
+    pool = init_league_pool(p0, pool_size=3, initial_id="anchor_0", initial_is_anchor=True)
+    pool = insert_pool_snapshot(pool, p1, "hist_1", is_anchor=False)
+    pool = insert_pool_snapshot(pool, p2, "hist_2", is_anchor=False)
+    assert list(pool.valid_mask) == [True, True, True]
+    assert pool.snapshot_ids == ("anchor_0", "hist_1", "hist_2")
+
+    # Full pool: must evict oldest non-anchor ("hist_1"), never "anchor_0"
+    pool = insert_pool_snapshot(pool, p3, "hist_3", is_anchor=False)
+    assert pool.snapshot_ids == ("anchor_0", "hist_3", "hist_2")
+    assert bool(pool.anchor_mask[0]) is True
+
+    # Next insertion evicts "hist_2", still preserving "anchor_0"
+    pool = insert_pool_snapshot(pool, p1, "hist_4", is_anchor=False)
+    assert pool.snapshot_ids == ("anchor_0", "hist_3", "hist_4")
+
+
+def test_update_loadout_winrates_ema() -> None:
+    wr = np.full((15,), 0.5, dtype=np.float32)
+    wins = np.zeros((15,), dtype=np.float32)
+    eps = np.zeros((15,), dtype=np.float32)
+    wins[0] = 4.0
+    eps[0] = 4.0
+    wins[2] = 0.0
+    eps[2] = 2.0
+    updated = update_loadout_winrates(wr, wins, eps, ema_decay=0.9)
+    assert np.isclose(updated[0], 0.55, atol=1e-6)
+    assert np.isclose(updated[1], 0.5, atol=1e-6)
+    assert np.isclose(updated[2], 0.45, atol=1e-6)
