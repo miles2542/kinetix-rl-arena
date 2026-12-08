@@ -172,9 +172,36 @@ def _emit_json(event: str, **payload: Any) -> None:
     print(json.dumps(record, sort_keys=True), flush=True)
 
 
+@jax.jit
+def _all_finite_scalar(tree: Any) -> jnp.ndarray:
+    return jax.tree_util.tree_reduce(
+        lambda acc, x: acc & jnp.all(jnp.isfinite(x)),
+        tree,
+        jnp.bool_(True),
+    )
+
+
 def _tree_all_finite(tree: Any) -> bool:
-    leaves = jax.tree.leaves(tree)
-    return all(bool(jnp.all(jnp.isfinite(x))) for x in leaves)
+    return bool(_all_finite_scalar(tree))
+
+
+def resolve_compute_dtype(spec: str | None = None) -> str:
+    """Resolve KINETIX_COMPUTE_DTYPE ('auto', 'float32', 'bfloat16', 'float16')."""
+    raw = os.environ.get("KINETIX_COMPUTE_DTYPE", "auto") if spec is None else spec
+    norm = raw.strip().lower()
+    if norm == "auto":
+        backend = jax.default_backend().lower()
+        if backend == "tpu":
+            return "bfloat16"
+        if backend in ("gpu", "cuda"):
+            return "float16"
+        return "float32"
+    if norm in ("float32", "bfloat16", "float16"):
+        return norm
+    raise ValueError(
+        f"Unsupported KINETIX_COMPUTE_DTYPE {raw!r}; "
+        "expected 'auto', 'float32', 'bfloat16', or 'float16'"
+    )
 
 
 def _resolve_balance_mode(balance_mode: str) -> int:
@@ -482,7 +509,7 @@ def _run_smoke(
     steps = max(2, args.max_steps) if args.max_steps is not None else 2
 
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
-    net_config = NetworkConfig()
+    net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     ppo_config = PPOConfig(
         num_envs=total_envs,
         rollout_len=rollout_len,
@@ -644,7 +671,7 @@ def _run_league_train(
 
     total_envs = envs_per_dev * num_devices
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
-    net_config = NetworkConfig()
+    net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     ppo_config = PPOConfig(
         num_envs=total_envs,
         rollout_len=args.rollout_len,
@@ -699,6 +726,13 @@ def _run_league_train(
 
     prev_block_indices: np.ndarray | None = None
     prev_self_play_mask: np.ndarray | None = None
+    refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "1")))
+    cached_opp_key: tuple[tuple[int, ...], tuple[str, ...]] | None = None
+    cached_sp_mask: np.ndarray | None = None
+    cached_loadout_probs: np.ndarray | None = None
+    sharded_block_opp: Any = None
+    sharded_sp_mask: Any = None
+    sharded_loadout_probs: Any = None
 
     while True:
         if args.max_steps is not None and steps_done >= args.max_steps:
@@ -706,8 +740,16 @@ def _run_league_train(
         if time.monotonic() >= deadline:
             break
 
-        block_indices, self_play_mask = allocate_opponent_blocks(pool, league_cfg, np_rng)
-        block_opp_params = gather_block_opponent_params(pool.actor_params, block_indices)
+        if (
+            prev_block_indices is None
+            or prev_self_play_mask is None
+            or (steps_done % refresh_interval == 0)
+        ):
+            block_indices, self_play_mask = allocate_opponent_blocks(pool, league_cfg, np_rng)
+        else:
+            block_indices = prev_block_indices
+            self_play_mask = prev_self_play_mask
+
         loadout_probs = compute_loadout_sampling_probs(
             mode=league_cfg.mode,
             specialist_mask=league_cfg.specialist_mask,
@@ -718,21 +760,45 @@ def _run_league_train(
                 self_play_mask != prev_self_play_mask
             )
             if bool(np.any(changed_blocks)):
-                rng_key, k_reset = jax.random.split(rng_key)
-                sharded_carry = reset_switched_blocks_sharded(
-                    sharded_carry,
-                    jnp.asarray(changed_blocks, dtype=jnp.bool_),
-                    rng_key=k_reset,
-                    env_config=env_config,
-                    loadout_probs=loadout_probs,
-                    opponent_loadout_probs=opp_loadout_probs,
-                    mesh=mesh,
+                rng, k_reset = jax.random.split(rng)
+                sharded_carry = shard_rollout_carry(
+                    reset_switched_blocks_sharded(
+                        sharded_carry,
+                        jnp.asarray(changed_blocks, dtype=jnp.bool_),
+                        rng_key=k_reset,
+                        env_config=env_config,
+                        loadout_probs=loadout_probs,
+                        opponent_loadout_probs=opp_loadout_probs,
+                    ),
+                    mesh,
                 )
         prev_block_indices = block_indices.copy()
         prev_self_play_mask = self_play_mask.copy()
-        sharded_block_opp = replicate_pytree(block_opp_params, mesh)
-        sharded_sp_mask = replicate_pytree(jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh)
-        sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
+
+        opp_key = (tuple(int(i) for i in block_indices), pool.snapshot_ids)
+        if sharded_block_opp is None or opp_key != cached_opp_key:
+            block_opp_params = gather_block_opponent_params(pool.actor_params, block_indices)
+            sharded_block_opp = replicate_pytree(block_opp_params, mesh)
+            cached_opp_key = opp_key
+
+        if (
+            sharded_sp_mask is None
+            or cached_sp_mask is None
+            or not np.array_equal(self_play_mask, cached_sp_mask)
+        ):
+            sharded_sp_mask = replicate_pytree(
+                jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh
+            )
+            cached_sp_mask = self_play_mask.copy()
+
+        loadout_probs_np = np.asarray(loadout_probs, dtype=np.float32)
+        if (
+            sharded_loadout_probs is None
+            or cached_loadout_probs is None
+            or not np.array_equal(loadout_probs_np, cached_loadout_probs)
+        ):
+            sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
+            cached_loadout_probs = loadout_probs_np
 
         t0 = time.monotonic()
         sharded_state, sharded_carry, metrics = step_fn(
@@ -926,7 +992,7 @@ def _run_eval_mode(
     from kinetix.rl.eval import curate_top_drama_replays, evaluate_15x15_round_robin
 
     t0 = time.monotonic()
-    net_config = NetworkConfig()
+    net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
     rl_params = _load_eval_params(args, net_config, registry)
 

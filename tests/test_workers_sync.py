@@ -465,3 +465,77 @@ class TestTrainWorkerEndToEnd:
         kxr_files = list((work_dir / "curated_replays").glob("*.kxr"))
         assert len(kxr_files) >= 1
 
+    def test_tree_all_finite_scalar_and_compute_dtype(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import jax.numpy as jnp
+
+        from kinetix.workers.train_worker import _tree_all_finite, resolve_compute_dtype
+
+        assert _tree_all_finite({"a": jnp.ones((2, 3)), "b": jnp.zeros((4,))}) is True
+        assert _tree_all_finite({"a": jnp.array([1.0, jnp.nan])}) is False
+        assert _tree_all_finite({"a": jnp.array([1.0, jnp.inf])}) is False
+
+        assert resolve_compute_dtype("float32") == "float32"
+        assert resolve_compute_dtype("bfloat16") == "bfloat16"
+        assert resolve_compute_dtype("float16") == "float16"
+        monkeypatch.setattr("jax.default_backend", lambda: "tpu")
+        assert resolve_compute_dtype("auto") == "bfloat16"
+        monkeypatch.setattr("jax.default_backend", lambda: "gpu")
+        assert resolve_compute_dtype("auto") == "float16"
+        monkeypatch.setattr("jax.default_backend", lambda: "cpu")
+        assert resolve_compute_dtype("auto") == "float32"
+        with pytest.raises(ValueError, match="KINETIX_COMPUTE_DTYPE"):
+            resolve_compute_dtype("int8")
+
+    def test_run_league_train_block_switch_and_param_cache(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import numpy as np
+
+        from kinetix.rl import league as league_mod
+        from kinetix.workers import train_worker
+
+        calls = {"alloc": 0, "gather": 0}
+        alloc_plan = [
+            (np.array([0, 0], dtype=np.int32), np.array([True, False], dtype=bool)),
+            (np.array([0, 0], dtype=np.int32), np.array([True, False], dtype=bool)),
+            (np.array([1, 0], dtype=np.int32), np.array([False, False], dtype=bool)),
+        ]
+
+        def fake_alloc(pool, cfg, rng=None):
+            idx = min(calls["alloc"], len(alloc_plan) - 1)
+            calls["alloc"] += 1
+            return alloc_plan[idx]
+
+        orig_gather = league_mod.gather_block_opponent_params
+
+        def counting_gather(pool_actor_params, block_slot_indices):
+            calls["gather"] += 1
+            return orig_gather(pool_actor_params, block_slot_indices)
+
+        monkeypatch.setattr(league_mod, "allocate_opponent_blocks", fake_alloc)
+        monkeypatch.setattr(league_mod, "gather_block_opponent_params", counting_gather)
+
+        work_dir = tmp_path / "league_cache_work"
+        rc = train_worker.main(
+            [
+                "--mode",
+                "joint",
+                "--max-steps",
+                "3",
+                "--envs-per-device",
+                "4",
+                "--pool-size",
+                "2",
+                "--rollout-len",
+                "2",
+                "--work-dir",
+                str(work_dir),
+            ]
+        )
+        assert rc == 0
+        assert calls["alloc"] == 3
+        # Step 0 gathers, Step 1 hits cache, Step 2 switches block and gathers again
+        assert calls["gather"] == 2
+
