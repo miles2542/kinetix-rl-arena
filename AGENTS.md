@@ -18,8 +18,8 @@ Solo deep-RL project where AI agents master asymmetric 4-element isometric 3D co
 ## Where Code Lives
 - `kinetix/sim/` — Pure JAX/XLA 20 Hz 2.5D simulator (`types.py`, `config.py`, `arena.py`, `physics.py`, `abilities.py`, `reactions.py`, `obs.py`, `env.py`).
 - `kinetix/replay/` — `KXR1` codec (`codec.py`), match-drama scorer (`drama.py`), scripted showcase runner (`showcase.py`).
-- `kinetix/rl/` — *(Upcoming)* Flax Linen Entity-Attention + GRU Actor, separate-encoder Privileged CTDE Critic, `jax.shard_map` PPO, HBM PFSP/Exploiter League, 15×15 Nash/Elo/entropy evaluator.
-- `kinetix/workers/` — *(Upcoming)* Stateless Kaggle TPU v5e-8 / 2×T4 and Colab Pro headless runners + Hugging Face Hub CAS sync.
+- `kinetix/rl/` — Flax Linen Entity-Attention + GRU Actor, separate-encoder Privileged CTDE Critic (`networks.py`), JIT recurrent PPO + `jax.shard_map` (`ppo.py`), vectorized rollouts + `.kxr` telemetry bridge (`rollout.py`), cross-platform msgpack checkpoints (`checkpoint.py`).
+- `kinetix/workers/` — *(Upcoming)* HBM PFSP/Exploiter League, 15×15 Nash/Elo/entropy evaluator, stateless Kaggle TPU v5e-8 / 2×T4 and Colab Pro headless runners + Hugging Face Hub CAS sync.
 - `viewer/` — Standalone React + Vite + TypeScript + Three.js (`WebGPURenderer` + TSL) + WebCodecs (`mediabunny`) isometric 3D spectator app.
 - `scripts/kaggle_run.py` — Multi-account Kaggle CLI wrapper loading local `~/.kaggle/access_token.<account>.bak` profiles via `KAGGLE_API_TOKEN`.
 - `tests/` — Pytest suite (`test_sim_physics.py`, `test_sim_combat.py`, `test_replay.py`, plus upcoming `test_rl_*.py`).
@@ -27,7 +27,7 @@ Solo deep-RL project where AI agents master asymmetric 4-element isometric 3D co
 ## Build, Test & Verification Ladder
 Match verification depth to the layer you change before claiming done:
 - **Python simulator / RL (`uv`):** `uv run pytest` (add property tests, determinism checks, and NaN/gradient checks for sim/RL math).
-- **Local 8-chip `jax.shard_map` parity (before touching TPU quota):** Run multi-device sharding/collective tests locally on CPU with `XLA_FLAGS="--xla_force_host_platform_device_count=8"`.
+- **Local 8-chip `jax.shard_map` parity (before touching TPU quota):** Run multi-device sharding/collective tests locally on CPU with `XLA_FLAGS="--xla_force_host_platform_device_count=8"`. On JAX 0.12.1+, pass `check_vma=False` to `jax.shard_map` (sim `fori_loop` carries start from unvarying `empty_tick_events()` constants).
 - **RL learning sanity gate:** Verify policy + CTDE critic actually learn (e.g., overfit a deterministic scripted dummy bot with rising win-rate and falling value loss) before launching remote TPU/GPU runs.
 - **3D viewer (`pnpm 12`):** Run commands from inside `viewer/` (`Push-Location viewer; pnpm test; pnpm build; Pop-Location`) so `viewer/pnpm-workspace.yaml` applies cleanly. For visual/shader changes, capture and inspect real rendered screenshots (use space-free temp paths and isolated `--user-data-dir` for headless Chrome).
 - **Remote compute hygiene:** Always wrap Colab Pro runs in `try ... finally: google.colab.runtime.unassign()`. Keep fixed Kaggle kernel slugs so UI-bound `UserSecretsClient` secrets (`HF_TOKEN`) persist across pushes. Use `HfApi.create_commit(..., parent_commit=tip_sha)` for optimistic CAS on shared league JSONs.
