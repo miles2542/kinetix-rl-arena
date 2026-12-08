@@ -627,13 +627,19 @@ def _run_smoke(
 
     zero_nan_ok = _tree_all_finite(sharded_state.params) and _tree_all_finite(metrics)
 
+    prev_block_indices = block_indices.copy()
+    prev_sp_mask = self_play_mask.copy()
     steady_steps = steps - 1
     steady_start = time.monotonic()
     for _ in range(steady_steps):
         block_indices, self_play_mask = allocate_opponent_blocks(pool, league_cfg, np_rng)
-        block_opp_params = gather_block_opponent_params(pool.actor_params, block_indices)
-        sharded_block_opp = replicate_pytree(block_opp_params, mesh)
-        sharded_sp_mask = replicate_pytree(jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh)
+        if not np.array_equal(block_indices, prev_block_indices):
+            block_opp_params = gather_block_opponent_params(pool.actor_params, block_indices)
+            sharded_block_opp = replicate_pytree(block_opp_params, mesh)
+            prev_block_indices = block_indices.copy()
+        if not np.array_equal(self_play_mask, prev_sp_mask):
+            sharded_sp_mask = replicate_pytree(jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh)
+            prev_sp_mask = self_play_mask.copy()
         sharded_state, sharded_carry, metrics = step_fn(
             sharded_state,
             sharded_carry,

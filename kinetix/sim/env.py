@@ -227,7 +227,7 @@ def reset(
         aim=aim,
         hp=jnp.where(active_mask, max_hp, 0.0),
         max_hp=max_hp,
-        energy=jnp.where(active_mask, 50.0, 0.0),
+        energy=jnp.where(active_mask, jnp.float32(50.0), jnp.float32(0.0)),
         power_scale=power_scale,
         energy_regen=energy_regen,
         cooldowns=jnp.zeros((MAX_FIGHTERS, NUM_VERBS), dtype=jnp.int16),
