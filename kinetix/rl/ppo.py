@@ -134,14 +134,16 @@ def _compute_batch_targets(
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Compute per-fighter advantages (T, N, 4) and per-team critic returns (T, N, 2)."""
     tr = batch.transitions
-    # Team-averaged rewards (T, N, 2) so 1v1 and 2v2 share identical value scale
-    t0_m = (tr.active_mask & (tr.team_id == 0)).astype(jnp.float32)
-    t1_m = (tr.active_mask & (tr.team_id == 1)).astype(jnp.float32)
+    # Team-averaged rewards over living active fighters (T, N, 2) so 1v1 and 2v2 share
+    # identical value scale and a 2v2 teammate KO never halves the survivor's critic target.
+    living = tr.active_mask & tr.alive_mask
+    t0_m = (living & (tr.team_id == 0)).astype(jnp.float32)
+    t1_m = (living & (tr.team_id == 1)).astype(jnp.float32)
     r0 = jnp.sum(tr.rewards * t0_m, axis=-1) / jnp.maximum(jnp.sum(t0_m, axis=-1), 1.0)
     r1 = jnp.sum(tr.rewards * t1_m, axis=-1) / jnp.maximum(jnp.sum(t1_m, axis=-1), 1.0)
     team_rewards = jnp.stack([r0, r1], axis=-1).astype(jnp.float32)  # (T, N, 2)
 
-    _, team_returns = compute_gae(
+    team_adv, team_returns = compute_gae(
         rewards=team_rewards,
         values=tr.values,
         dones=tr.done,
@@ -150,20 +152,10 @@ def _compute_batch_targets(
         gae_lambda=ppo_config.gae_lambda,
     )
 
-    # Index team values per fighter slot (T, N, 4) for per-fighter GAE
+    # Gather team advantages per fighter slot (T, N, 4) so Actor GAE and Privileged Critic
+    # share the exact same living-fighter team return stream in both 1v1 and 2v2.
     slot_team = jnp.clip(tr.team_id.astype(jnp.int32), 0, 1)  # (T, N, 4)
-    fighter_values = jnp.take_along_axis(tr.values, slot_team, axis=-1)  # (T, N, 4)
-    last_slot_team = slot_team[-1]  # (N, 4) — fighter teams are fixed (0, 0, 1, 1)
-    last_fighter_values = jnp.take_along_axis(batch.last_values, last_slot_team, axis=-1)  # (N, 4)
-
-    fighter_adv, _ = compute_gae(
-        rewards=tr.rewards,
-        values=fighter_values,
-        dones=tr.done,
-        last_values=last_fighter_values,
-        gamma=ppo_config.gamma,
-        gae_lambda=ppo_config.gae_lambda,
-    )
+    fighter_adv = jnp.take_along_axis(team_adv, slot_team, axis=-1)  # (T, N, 4)
     return fighter_adv, team_returns
 
 
@@ -172,11 +164,12 @@ def _ppo_minibatch_loss(
     mb_transitions: Transition,
     mb_init_actor_carry: jnp.ndarray,
     mb_init_critic_carry: jnp.ndarray,
-    mb_fighter_adv: jnp.ndarray,
+    mb_norm_adv: jnp.ndarray,
     mb_team_returns: jnp.ndarray,
     *,
     net_config: NetworkConfig,
     ppo_config: PPOConfig,
+    axis_name: str | None = None,
 ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Sequence-preserving recurrent PPO loss over a minibatch of shape (T, M, ...)."""
     actor = EntityAttentionActor(config=net_config)
@@ -206,18 +199,21 @@ def _ppo_minibatch_loss(
     )
 
     mask_f = mb_transitions.learner_mask.astype(jnp.float32)  # (T, M, 4)
-    denom = jnp.maximum(jnp.sum(mask_f), jnp.float32(1.0))
-
-    # Masked advantage normalization in FP32
-    adv_mean = jnp.sum(mb_fighter_adv * mask_f) / denom
-    adv_var = jnp.sum(((mb_fighter_adv - adv_mean) ** 2) * mask_f) / denom
-    norm_adv = (mb_fighter_adv - adv_mean) / jnp.sqrt(adv_var + jnp.float32(1e-8))
+    local_count = jnp.sum(mask_f)
+    if axis_name is not None:
+        # Weight actor/entropy terms by global living-learner sample count so pmean(grads)
+        # equals the exact global sample mean even when 2v2 alive counts vary across chips.
+        global_count = jnp.maximum(jax.lax.psum(local_count, axis_name=axis_name), jnp.float32(1.0))
+        num_devices = jax.lax.psum(jnp.float32(1.0), axis_name=axis_name)
+        denom = global_count / num_devices
+    else:
+        denom = jnp.maximum(local_count, jnp.float32(1.0))
 
     log_ratio = jnp.clip(new_log_probs - mb_transitions.log_prob, -20.0, 20.0)
     ratio = jnp.exp(log_ratio)
 
-    pg_loss1 = -norm_adv * ratio
-    pg_loss2 = -norm_adv * jnp.clip(
+    pg_loss1 = -mb_norm_adv * ratio
+    pg_loss2 = -mb_norm_adv * jnp.clip(
         ratio, 1.0 - ppo_config.clip_eps, 1.0 + ppo_config.clip_eps
     )
     policy_loss = jnp.sum(jnp.maximum(pg_loss1, pg_loss2) * mask_f) / denom
@@ -273,6 +269,21 @@ def _ppo_update_epochs(
         raise ValueError(f"num_envs ({num_envs}) must be divisible by num_minibatches ({num_mb})")
     mb_size = num_envs // num_mb
 
+    # Global (cross-device when sharded) masked advantage normalization in FP32
+    full_mask_f = batch.transitions.learner_mask.astype(jnp.float32)
+    adv_sum = jnp.sum(fighter_adv * full_mask_f)
+    adv_count = jnp.sum(full_mask_f)
+    if axis_name is not None:
+        adv_sum = jax.lax.psum(adv_sum, axis_name=axis_name)
+        adv_count = jax.lax.psum(adv_count, axis_name=axis_name)
+    safe_count = jnp.maximum(adv_count, jnp.float32(1.0))
+    adv_mean = adv_sum / safe_count
+    adv_sq_sum = jnp.sum(((fighter_adv - adv_mean) ** 2) * full_mask_f)
+    if axis_name is not None:
+        adv_sq_sum = jax.lax.psum(adv_sq_sum, axis_name=axis_name)
+    adv_var = adv_sq_sum / safe_count
+    norm_fighter_adv = (fighter_adv - adv_mean) / jnp.sqrt(adv_var + jnp.float32(1e-8))
+
     grad_fn = jax.value_and_grad(_ppo_minibatch_loss, has_aux=True)
 
     def _epoch_step(carry, epoch_key):
@@ -284,7 +295,7 @@ def _ppo_update_epochs(
             mb_tr = jax.tree.map(lambda x: x[:, idx], batch.transitions)
             mb_a_c = batch.init_actor_carry[idx]
             mb_c_c = batch.init_critic_carry[idx]
-            mb_adv = fighter_adv[:, idx]
+            mb_adv = norm_fighter_adv[:, idx]
             mb_ret = team_returns[:, idx]
 
             (_, metrics), grads = grad_fn(
@@ -296,6 +307,7 @@ def _ppo_update_epochs(
                 mb_ret,
                 net_config=net_config,
                 ppo_config=ppo_config,
+                axis_name=axis_name,
             )
             if axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=axis_name)
@@ -349,6 +361,7 @@ def make_ppo_train_step(
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ):
     """Build a single-device @jax.jit PPO train step taking (train_state, rollout_carry, opponent_params)."""
+    configure_jax_fp32()
 
     @jax.jit
     def _train_step(
@@ -421,6 +434,7 @@ def make_sharded_train_step(
       - rollout_carry: leading axis (num_devices, envs_per_device, ...) sharded with P("devices")
       - opponent_params: replicated P()
     """
+    configure_jax_fp32()
 
     def _per_device_step(
         train_state: TrainState,

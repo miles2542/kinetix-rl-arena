@@ -7,11 +7,13 @@ from pathlib import Path
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from kinetix.replay.codec import load_kxr
 from kinetix.rl.networks import KXR_ATTN_NONE_ID, KXR_ATTN_SHRINE_ID, NetworkConfig, init_rl_params
 from kinetix.rl.ppo import (
     PPOConfig,
+    _compute_batch_targets,
     compute_gae,
     create_device_mesh,
     create_train_state,
@@ -20,7 +22,14 @@ from kinetix.rl.ppo import (
     replicate_pytree,
     shard_rollout_carry,
 )
-from kinetix.rl.rollout import dummy_bot_action, init_rollout_carry, rollout_to_kxr
+from kinetix.rl.rollout import (
+    RolloutBatch,
+    Transition,
+    collect_rollout,
+    dummy_bot_action,
+    init_rollout_carry,
+    rollout_to_kxr,
+)
 from kinetix.sim.config import BALANCE_COMPETITIVE, default_config
 from kinetix.sim.env import make_element_masks_1v1
 
@@ -184,3 +193,53 @@ def test_rollout_to_kxr_telemetry_bridge(tmp_path: Path) -> None:
         assert t0.entropy >= 0.0
         assert all((tid <= KXR_ATTN_SHRINE_ID) or (tid == KXR_ATTN_NONE_ID) for tid in t0.attn_target_ids)
         assert any(w > 0.0 for w in t0.attn_weights)
+
+
+def test_train_both_teams_with_opponent_fn_rejected() -> None:
+    env_cfg = default_config(BALANCE_COMPETITIVE)
+    params = init_rl_params(jax.random.PRNGKey(0), TINY_NET)
+    carry = init_rollout_carry(jax.random.PRNGKey(1), 2, TINY_NET, env_cfg)
+    with pytest.raises(ValueError, match="train_both_teams"):
+        collect_rollout(
+            carry,
+            params,
+            params.actor,
+            rollout_len=2,
+            net_config=TINY_NET,
+            env_config=env_cfg,
+            train_both_teams=True,
+            opponent_policy_fn=dummy_bot_action,
+        )
+
+
+def test_2v2_team_target_ignores_dead_teammate() -> None:
+    # 1 step, 1 env, 2v2 active; slot 1 (Team 0) is already dead so only slot 0 receives reward +2.0
+    dummy = jnp.zeros((1, 1), dtype=jnp.float32)
+    tr = Transition(
+        obs=dummy,  # type: ignore[arg-type]
+        critic_state=dummy,  # type: ignore[arg-type]
+        action_mask=dummy,  # type: ignore[arg-type]
+        action=dummy,  # type: ignore[arg-type]
+        log_prob=jnp.zeros((1, 1, 4), dtype=jnp.float32),
+        values=jnp.zeros((1, 1, 2), dtype=jnp.float32),
+        rewards=jnp.array([[[2.0, 0.0, -1.0, -1.0]]], dtype=jnp.float32),
+        done=jnp.array([[True]], dtype=jnp.bool_),
+        prev_done=jnp.array([[False]], dtype=jnp.bool_),
+        learner_mask=jnp.array([[[True, False, False, False]]], dtype=jnp.bool_),
+        team_id=jnp.array([[[0, 0, 1, 1]]], dtype=jnp.int8),
+        active_mask=jnp.array([[[True, True, True, True]]], dtype=jnp.bool_),
+        alive_mask=jnp.array([[[True, False, True, True]]], dtype=jnp.bool_),
+        winner_team=jnp.array([[0]], dtype=jnp.int8),
+        learner_team=jnp.array([[0]], dtype=jnp.int8),
+    )
+    batch = RolloutBatch(
+        transitions=tr,
+        init_actor_carry=jnp.zeros((1, 4, 1), dtype=jnp.float32),
+        init_critic_carry=jnp.zeros((1, 1), dtype=jnp.float32),
+        last_values=jnp.zeros((1, 2), dtype=jnp.float32),
+    )
+    fighter_adv, team_returns = _compute_batch_targets(batch, PPOConfig())
+    # Team 0 survivor's target must be full +2.0 (NOT halved to +1.0)
+    assert np.isclose(float(team_returns[0, 0, 0]), 2.0, atol=1e-6)
+    assert np.isclose(float(team_returns[0, 0, 1]), -1.0, atol=1e-6)
+    assert np.isclose(float(fighter_adv[0, 0, 0]), 2.0, atol=1e-6)

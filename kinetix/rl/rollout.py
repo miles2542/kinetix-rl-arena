@@ -12,7 +12,9 @@ import jax.numpy as jnp
 import numpy as np
 
 from kinetix.replay.codec import AITelemetryFrame, KxrReplay, ReplayRecorder, save_kxr
+from kinetix.rl.checkpoint import configure_jax_fp32
 from kinetix.rl.networks import (
+    KXR_ATTN_NONE_ID,
     EntityAttentionActor,
     NetworkConfig,
     PrivilegedCTDECritic,
@@ -65,6 +67,7 @@ class Transition(NamedTuple):
     learner_mask: jnp.ndarray  # bool[T, N, 4]
     team_id: jnp.ndarray  # int8[T, N, 4]
     active_mask: jnp.ndarray  # bool[T, N, 4]
+    alive_mask: jnp.ndarray  # bool[T, N, 4] (pre-step alive mask matching env reward gating)
     winner_team: jnp.ndarray  # int8[T, N]
     learner_team: jnp.ndarray  # int8[T, N]
 
@@ -191,6 +194,10 @@ def collect_rollout(
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ) -> tuple[RolloutCarry, RolloutBatch]:
     """Collect a T-step recurrent rollout with branchless auto-reset and team symmetry."""
+    if train_both_teams and opponent_policy_fn is not None:
+        raise ValueError(
+            "train_both_teams=True requires self-play (opponent_policy_fn must be None)"
+        )
     if active_mask is None:
         active_mask = jnp.array([True, False, True, False], dtype=jnp.bool_)
 
@@ -257,6 +264,7 @@ def collect_rollout(
             learner_mask=learner_mask,
             team_id=c.env_state.fighters.team,
             active_mask=c.env_state.fighters.active,
+            alive_mask=c.env_state.fighters.alive,
             winner_team=next_state.winner_team,
             learner_team=c.learner_team,
         )
@@ -327,6 +335,7 @@ def rollout_to_kxr(
     team1_policy_fn: OpponentPolicyFn | None = None,
 ) -> KxrReplay:
     """Run a real match driven by Actor/Critic and export a .kxr replay with live AI telemetry."""
+    configure_jax_fp32()
     if env_config is None:
         env_config = default_config()
     if active_mask is None:
@@ -415,25 +424,49 @@ def rollout_to_kxr(
         wp0 = float(1.0 / (1.0 + math.exp(-float(np.clip(vals_np[0] - vals_np[1], -12.0, 12.0)))))
         wp1 = 1.0 - wp0
 
-        ai_frames = [
-            AITelemetryFrame(
-                win_prob=wp0 if teams_np[i] == 0 else wp1,
-                entropy=max(0.0, float(ent_np[i])),
-                attn_target_ids=(
-                    int(ids_np[i, 0]),
-                    int(ids_np[i, 1]),
-                    int(ids_np[i, 2]),
-                    int(ids_np[i, 3]),
-                ),
-                attn_weights=(
-                    float(w_np[i, 0]),
-                    float(w_np[i, 1]),
-                    float(w_np[i, 2]),
-                    float(w_np[i, 3]),
-                ),
+        # Map zone pool slots (36..51) to sparse active-zone indices matching KXR1 decoder,
+        # and clear any attention target that deactivated on this step.
+        f_alive = np.asarray(state.fighters.active & state.fighters.alive, dtype=np.bool_)
+        p_act = np.asarray(state.projectiles.active, dtype=np.bool_)
+        z_act = np.asarray(state.zones.active, dtype=np.bool_)
+        pl_act = np.asarray(state.pillars.active, dtype=np.bool_)
+        zone_slot_to_sparse = {int(slot): idx for idx, slot in enumerate(np.flatnonzero(z_act))}
+
+        def _remap_attn(tid: int, w: float) -> tuple[int, float]:
+            if tid == KXR_ATTN_NONE_ID or w <= 0.0:
+                return KXR_ATTN_NONE_ID, 0.0
+            if 0 <= tid < 4:
+                return (tid, w) if f_alive[tid] else (KXR_ATTN_NONE_ID, 0.0)
+            if 4 <= tid < 36:
+                return (tid, w) if p_act[tid - 4] else (KXR_ATTN_NONE_ID, 0.0)
+            if 36 <= tid < 52:
+                sparse_i = zone_slot_to_sparse.get(tid - 36)
+                return (36 + sparse_i, w) if sparse_i is not None else (KXR_ATTN_NONE_ID, 0.0)
+            if 52 <= tid < 68:
+                return (tid, w) if pl_act[tid - 52] else (KXR_ATTN_NONE_ID, 0.0)
+            return tid, w
+
+        ai_frames: list[AITelemetryFrame] = []
+        for i in range(MAX_FIGHTERS):
+            remapped = [_remap_attn(int(ids_np[i, k]), float(w_np[i, k])) for k in range(4)]
+            ai_frames.append(
+                AITelemetryFrame(
+                    win_prob=wp0 if teams_np[i] == 0 else wp1,
+                    entropy=max(0.0, float(ent_np[i])),
+                    attn_target_ids=(
+                        remapped[0][0],
+                        remapped[1][0],
+                        remapped[2][0],
+                        remapped[3][0],
+                    ),
+                    attn_weights=(
+                        remapped[0][1],
+                        remapped[1][1],
+                        remapped[2][1],
+                        remapped[3][1],
+                    ),
+                )
             )
-            for i in range(MAX_FIGHTERS)
-        ]
         recorder.record_tick(state, tick_events=info.events, ai_telemetry=ai_frames)
 
     replay = recorder.build_replay(state)

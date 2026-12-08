@@ -28,10 +28,13 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def _cast_to_target_dtypes(restored: Any, target: Any) -> Any:
-    """Ensure restored arrays match target PyTree dtypes and JAX array type."""
+    """Ensure restored arrays match target PyTree dtypes, JAX array type, and sharding."""
 
     def _convert(val: Any, ref: Any) -> Any:
-        if isinstance(ref, (jax.Array, jnp.ndarray)):
+        if isinstance(ref, jax.Array):
+            arr = jnp.asarray(val, dtype=ref.dtype)
+            return jax.device_put(arr, ref.sharding)
+        if isinstance(ref, jnp.ndarray):
             return jnp.asarray(val, dtype=ref.dtype)
         return val
 

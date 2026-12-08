@@ -10,6 +10,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 
+from kinetix.rl.checkpoint import configure_jax_fp32
 from kinetix.sim.abilities import VERB_IS_GROUND_TARGETED
 from kinetix.sim.config import (
     MAX_FIGHTERS,
@@ -561,6 +562,7 @@ def _dummy_critic_state() -> CriticState:
 
 def init_rl_params(rng_key: jnp.ndarray, config: NetworkConfig = NetworkConfig()) -> RLParams:
     """Initialize completely disjoint Actor and Privileged CTDE Critic parameter trees."""
+    configure_jax_fp32()
     k_actor, k_critic = jax.random.split(rng_key)
     actor = EntityAttentionActor(config=config)
     critic = PrivilegedCTDECritic(config=config)
