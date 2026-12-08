@@ -1,0 +1,55 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+.uv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / pnpm
+node_modules/
+.pnpm-store/
+.vite/
+dist-web/
+
+# JAX / XLA caches
+.jax_cache/
+jax_compilation_cache/
+xla_dump/
+
+# RL checkpoints, replays & large binaries (stored in external artifact registry)
+checkpoints/
+replays/
+artifacts/
+*.safetensors
+*.msgpack
+*.orbax
+*.pkl
+*.npz
+*.parquet
+*.mp4
+*.webm
+
+# Credentials & local env (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+kaggle.json
+token.json
+credentials.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
