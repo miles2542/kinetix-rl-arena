@@ -151,6 +151,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional PPO bootstrap updates against dummy_bot_action on fresh runs before league self-play.",
     )
     parser.add_argument(
+        "--dummy-mix-interval",
+        type=int,
+        default=0,
+        help="Run 1 PPO update against dummy_bot_action every N league updates to prevent self-play forgetting (0 disables).",
+    )
+    parser.add_argument(
         "--ent-coef",
         type=float,
         default=0.001,
@@ -882,7 +888,10 @@ def _run_league_train(
         use_team_symmetry=ppo_config.use_team_symmetry,
     )
 
-    if args.dummy_ppo_steps > 0 and int(train_state.step) == 0:
+    dummy_step_fn: Any = None
+    dummy_carry: Any = None
+    dummy_opp_placeholder: Any = None
+    if args.dummy_ppo_steps > 0 or args.dummy_mix_interval > 0:
         from kinetix.sim.env import make_element_masks_1v1
 
         dummy_fixed_masks = (
@@ -899,15 +908,27 @@ def _run_league_train(
             fixed_element_masks=dummy_fixed_masks,
             opponent_policy_fn=dummy_bot_action,
         )
+        rng, dummy_carry_key = jax.random.split(rng)
+        dummy_carry = _init_sharded_carry(
+            dummy_carry_key,
+            num_devices,
+            envs_per_dev,
+            net_config,
+            env_config,
+            mesh,
+            use_team_symmetry=ppo_config.use_team_symmetry,
+        )
         dummy_opp_placeholder = replicate_pytree(train_state.params.actor, mesh)
+
+    if args.dummy_ppo_steps > 0 and int(train_state.step) == 0:
         dummy_eps = 0.0
         dummy_wins = 0.0
         dummy_last: dict[str, Any] = {}
         for _ in range(args.dummy_ppo_steps):
             if time.monotonic() >= deadline:
                 break
-            sharded_state, sharded_carry, dummy_m = dummy_step_fn(
-                sharded_state, sharded_carry, dummy_opp_placeholder
+            sharded_state, dummy_carry, dummy_m = dummy_step_fn(
+                sharded_state, dummy_carry, dummy_opp_placeholder
             )
             jax.block_until_ready(dummy_m)
             ep_n = float(jnp.mean(dummy_m.get("episodes_finished", jnp.float32(0.0))))
@@ -1078,6 +1099,17 @@ def _run_league_train(
         total_episodes_completed += step_eps
         if step_eps > 0.0:
             ep_window.append((step_wr * step_eps, step_eps))
+
+        if (
+            dummy_step_fn is not None
+            and args.dummy_mix_interval > 0
+            and (steps_done % args.dummy_mix_interval == 0)
+        ):
+            sharded_state, dummy_carry, dummy_mix_m = dummy_step_fn(
+                sharded_state, dummy_carry, dummy_opp_placeholder
+            )
+            jax.block_until_ready(dummy_mix_m)
+            zero_nan_ok = zero_nan_ok and _tree_all_finite(dummy_mix_m)
 
         pool = update_pool_winrates(
             pool,
