@@ -249,6 +249,9 @@ class TestKaggleTemplates:
         assert "_installed_jax_pins" in script_text
         assert "Preinstalled JAX version changed" in script_text
         assert "C:\\Users\\" not in script_text
+        assert "git pull --ff-only" not in script_text
+        assert '"git", "fetch"' in script_text
+        assert "FETCH_HEAD" in script_text
 
 
 class TestColabLauncher:
@@ -271,6 +274,9 @@ class TestColabLauncher:
         assert "constraints.txt" in script
         assert "_installed_jax_pins" in script
         assert "Preinstalled JAX version changed" in script
+        assert "git pull --ff-only" not in script
+        assert '"git", "fetch"' in script
+        assert "FETCH_HEAD" in script
 
     def test_build_colab_command_and_dry_run_redacts_token(
         self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
@@ -340,6 +346,13 @@ class TestTrainWorkerCLI:
         assert default_args.rollout_len == 64
         assert default_args.seed == 42
         assert default_args.cleanup_smoke is False
+        assert default_args.max_env_steps is None
+        assert default_args.pool_snapshot_interval_steps == 150
+        assert default_args.snapshot_id is None
+        assert default_args.register_as_anchor is False
+        assert default_args.eval_interval_steps == 0
+        assert default_args.run_final_eval is False
+        assert default_args.eval_mode == "joint"
 
         for mode in ("specialist", "joint", "exploiter", "eval", "smoke"):
             parsed = parse_args(["--mode", mode, "--balance-mode", "unbound_avatar", "--specialist-mask", "15"])
@@ -460,10 +473,176 @@ class TestTrainWorkerEndToEnd:
         events = _extract_json_events(capsys.readouterr().out)
         summary = [e for e in events if e.get("event") == "worker_summary"][-1]
         assert summary["mode"] == "eval"
-        assert summary["curated_count"] >= 1
+        assert summary["curated_count"] == 5
         assert (work_dir / "eval_report.json").exists()
+        eval_report = json.loads((work_dir / "eval_report.json").read_text(encoding="utf-8"))
+        assert "anchor_eval" in eval_report
+        assert "dummy_bot" in eval_report["anchor_eval"]["per_anchor_win_rate"]
         kxr_files = list((work_dir / "curated_replays").glob("*.kxr"))
-        assert len(kxr_files) >= 1
+        assert len(kxr_files) == 5
+
+    def test_specialist_anchor_max_env_steps_eval_and_eval_mode_selection(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        import jax
+        import numpy as np
+
+        from kinetix.rl.networks import NetworkConfig, init_rl_params
+        from kinetix.workers import train_worker
+
+        backend = InMemoryHubBackend()
+        registry = LeagueRegistryClient(REPO_ID, backend=backend)
+
+        # 1. Train joint checkpoint first (creates joint snapshot with trained critic)
+        joint_dir = tmp_path / "joint_work"
+        rc_j = train_worker.main(
+            [
+                "--mode",
+                "joint",
+                "--max-env-steps",
+                "16",
+                "--envs-per-device",
+                "4",
+                "--rollout-len",
+                "4",
+                "--pool-size",
+                "2",
+                "--pool-snapshot-interval-steps",
+                "1",
+                "--snapshot-id",
+                "joint_anchor_1",
+                "--work-dir",
+                str(joint_dir),
+            ]
+        )
+        assert rc_j == 0
+        events_j = _extract_json_events(capsys.readouterr().out)
+        summary_j = [e for e in events_j if e.get("event") == "worker_summary"][-1]
+        assert summary_j["steps_done"] == 1
+        assert summary_j["snapshot_id"] == "joint_anchor_1"
+        assert (joint_dir / "snapshots" / "joint_anchor_1" / "params.msgpack").exists()
+        assert (joint_dir / "snapshots" / "joint_anchor_1" / "actor.msgpack").exists()
+
+        # Upload joint snapshot to InMemoryHubBackend
+        registry.upload_artifact_bundle(
+            joint_dir / "snapshots" / "joint_anchor_1",
+            "snapshots/joint_anchor_1",
+            commit_message="Upload joint_anchor_1",
+        )
+        registry.register_snapshot(
+            "joint_anchor_1",
+            {
+                "mode": "joint",
+                "step": summary_j["optimizer_step"],
+                "remote_prefix": "snapshots/joint_anchor_1",
+                "is_anchor": True,
+            },
+            is_anchor=True,
+        )
+
+        # 2. Train specialist snapshot after joint (newer generation) with --run-final-eval
+        spec_dir = tmp_path / "spec_work"
+        rc_s = train_worker.main(
+            [
+                "--mode",
+                "specialist",
+                "--specialist-mask",
+                "1",
+                "--max-steps",
+                "1",
+                "--envs-per-device",
+                "4",
+                "--rollout-len",
+                "4",
+                "--pool-size",
+                "2",
+                "--snapshot-id",
+                "specialist_fire",
+                "--register-as-anchor",
+                "--run-final-eval",
+                "--eval-max-ticks",
+                "10",
+                "--seed",
+                "7",
+                "--work-dir",
+                str(spec_dir),
+            ]
+        )
+        assert rc_s == 0
+        assert (spec_dir / "specialist_eval.json").exists()
+        assert (spec_dir / "snapshots" / "specialist_fire" / "specialist_eval.json").exists()
+        assert (spec_dir / "snapshots" / "specialist_fire" / "params.msgpack").exists()
+        spec_eval = json.loads((spec_dir / "specialist_eval.json").read_text(encoding="utf-8"))
+        assert spec_eval["specialist_mask"] == 1
+        assert spec_eval["total_matches"] == 64
+
+        registry.upload_artifact_bundle(
+            spec_dir / "snapshots" / "specialist_fire",
+            "snapshots/specialist_fire",
+            commit_message="Upload specialist_fire",
+        )
+        registry.register_snapshot(
+            "specialist_fire",
+            {
+                "mode": "specialist",
+                "specialist_mask": 1,
+                "step": 1,
+                "remote_prefix": "snapshots/specialist_fire",
+                "is_anchor": True,
+            },
+            is_anchor=True,
+        )
+
+        # 3. Verify _load_eval_params with --eval-mode joint selects joint_anchor_1 (not newer specialist_fire)
+        #    and loads its critic params (differs from fresh template critic)
+        net_cfg = NetworkConfig(compute_dtype="float32")
+        eval_args = parse_args(
+            [
+                "--mode",
+                "eval",
+                "--eval-mode",
+                "joint",
+                "--seed",
+                "999",
+                "--work-dir",
+                str(tmp_path / "eval_cache_work"),
+            ]
+        )
+        loaded_joint = train_worker._load_eval_params(eval_args, net_cfg, registry)
+        fresh_template = init_rl_params(jax.random.PRNGKey(999), net_cfg)
+        critic_diffs = [
+            not np.allclose(np.asarray(a), np.asarray(b))
+            for a, b in zip(
+                jax.tree.leaves(loaded_joint.critic),
+                jax.tree.leaves(fresh_template.critic),
+                strict=True,
+            )
+        ]
+        assert any(critic_diffs), "Critic params should be loaded from params.msgpack, not fresh template"
+
+        # Verify explicit --snapshot-id selects specialist_fire
+        spec_eval_args = parse_args(
+            [
+                "--mode",
+                "eval",
+                "--snapshot-id",
+                "specialist_fire",
+                "--seed",
+                "999",
+                "--work-dir",
+                str(tmp_path / "eval_cache_work2"),
+            ]
+        )
+        loaded_spec = train_worker._load_eval_params(spec_eval_args, net_cfg, registry)
+        actor_diffs = [
+            not np.allclose(np.asarray(a), np.asarray(b))
+            for a, b in zip(
+                jax.tree.leaves(loaded_spec.actor),
+                jax.tree.leaves(loaded_joint.actor),
+                strict=True,
+            )
+        ]
+        assert any(actor_diffs)
 
     def test_tree_all_finite_scalar_and_compute_dtype(
         self, monkeypatch: pytest.MonkeyPatch

@@ -17,6 +17,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from kinetix.rl.checkpoint import (
+    _cast_to_target_dtypes,
     configure_jax_fp32,
     load_actor_weights,
     load_checkpoint,
@@ -123,6 +124,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Optional cap on PPO update steps (useful for smoke tests).",
+    )
+    parser.add_argument(
+        "--max-env-steps",
+        type=int,
+        default=None,
+        help="Optional cap on total environment steps across all devices.",
+    )
+    parser.add_argument(
+        "--pool-snapshot-interval-steps",
+        type=int,
+        default=150,
+        help="Insert learner actor snapshot into LeaguePool every N PPO updates (0 disables).",
+    )
+    parser.add_argument(
+        "--snapshot-id",
+        type=str,
+        default=None,
+        help="Optional explicit snapshot ID for registration or evaluation.",
+    )
+    parser.add_argument(
+        "--register-as-anchor",
+        action="store_true",
+        help="Register the final snapshot as a frozen anchor in league_registry.json.",
+    )
+    parser.add_argument(
+        "--eval-interval-steps",
+        type=int,
+        default=0,
+        help="Run periodic inline evaluation every N PPO updates (0 disables).",
+    )
+    parser.add_argument(
+        "--run-final-eval",
+        action="store_true",
+        help="Run final anchor/behavioral evaluation at the end of training.",
+    )
+    parser.add_argument(
+        "--eval-mode",
+        choices=("joint", "specialist", "exploiter", "any"),
+        default="joint",
+        help="Snapshot mode filter when auto-selecting from league_registry.json in eval mode.",
     )
     parser.add_argument(
         "--work-dir",
@@ -489,12 +530,14 @@ def _build_league_pool(
     loaded_params: list[Any] = []
     loaded_ids: list[str] = []
     loaded_roles: list[int] = []
+    loaded_anchors: list[bool] = []
+    active_anchors = set(reg_data.get("active_anchors", []))
 
     if args.mode == "exploiter":
         main_items = [
             (sid, meta)
             for sid, meta in snap_items
-            if meta.get("mode") == "joint" or sid in reg_data.get("active_anchors", [])
+            if meta.get("mode") == "joint" or sid in active_anchors
         ]
         for sid, meta in reversed(main_items):
             remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
@@ -505,11 +548,23 @@ def _build_league_pool(
                 loaded_params.append(load_actor_weights(actor_path, initial_actor_params))
                 loaded_ids.append(sid)
                 loaded_roles.append(SLOT_ROLE_PFSP)
+                loaded_anchors.append(sid in active_anchors or bool(meta.get("is_anchor", False)))
                 break
         if not loaded_params:
             return init_league_pool(initial_actor_params, pool_size=pool_size)
 
-    for sid, meta in reversed(snap_items):
+    # Load frozen anchors first so initial specialist/joint anchors are preserved in the pool
+    ordered_items = [
+        (sid, meta)
+        for sid, meta in snap_items
+        if sid in active_anchors or bool(meta.get("is_anchor", False))
+    ] + [
+        (sid, meta)
+        for sid, meta in reversed(snap_items)
+        if sid not in active_anchors and not bool(meta.get("is_anchor", False))
+    ]
+
+    for sid, meta in ordered_items:
         if len(loaded_params) >= pool_size:
             break
         if sid in loaded_ids:
@@ -524,6 +579,7 @@ def _build_league_pool(
         loaded_ids.append(sid)
         is_exp = meta.get("mode") == "exploiter" or sid in active_exploiters
         loaded_roles.append(SLOT_ROLE_EXPLOITER if is_exp else SLOT_ROLE_PFSP)
+        loaded_anchors.append(sid in active_anchors or bool(meta.get("is_anchor", False)))
 
     if not loaded_params:
         return init_league_pool(initial_actor_params, pool_size=pool_size)
@@ -535,6 +591,10 @@ def _build_league_pool(
     slot_roles[:n_valid] = np.asarray(loaded_roles, dtype=np.int32)
     valid_mask = np.zeros((pool_size,), dtype=bool)
     valid_mask[:n_valid] = True
+    anchor_mask = np.zeros((pool_size,), dtype=bool)
+    anchor_mask[:n_valid] = np.asarray(loaded_anchors, dtype=bool)
+    slot_steps = np.zeros((pool_size,), dtype=np.int64)
+    slot_steps[:n_valid] = np.arange(1, n_valid + 1, dtype=np.int64)
     snapshot_ids = tuple(loaded_ids + [f"pad_{i}" for i in range(n_valid, pool_size)])
     return LeaguePool(
         actor_params=stacked,
@@ -542,6 +602,8 @@ def _build_league_pool(
         slot_roles=slot_roles,
         valid_mask=valid_mask,
         snapshot_ids=snapshot_ids,
+        anchor_mask=anchor_mask,
+        slot_steps=slot_steps,
     )
 
 
@@ -721,13 +783,17 @@ def _run_league_train(
     deadline: float,
 ) -> int:
     from kinetix.rl.league import (
+        SLOT_ROLE_EXPLOITER,
+        SLOT_ROLE_PFSP,
         LeagueConfig,
         allocate_opponent_blocks,
         compute_loadout_sampling_probs,
         compute_opponent_loadout_probs,
         gather_block_opponent_params,
+        insert_pool_snapshot,
         make_sharded_block_reset,
         make_sharded_league_train_step,
+        update_loadout_winrates,
         update_pool_winrates,
     )
 
@@ -801,8 +867,11 @@ def _run_league_train(
     last_metrics: dict[str, Any] = {}
     zero_nan_ok = True
 
+    loadout_winrates = np.full((15,), 0.5, dtype=np.float32)
+
     prev_block_indices: np.ndarray | None = None
     prev_self_play_mask: np.ndarray | None = None
+    prev_block_sids: tuple[str, ...] | None = None
     refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "16")))
     cached_opp_key: tuple[tuple[int, ...], tuple[str, ...]] | None = None
     cached_sp_mask: np.ndarray | None = None
@@ -813,6 +882,11 @@ def _run_league_train(
 
     while True:
         if args.max_steps is not None and steps_done >= args.max_steps:
+            break
+        if (
+            args.max_env_steps is not None
+            and (steps_done * total_envs * rollout_len) >= args.max_env_steps
+        ):
             break
         if time.monotonic() >= deadline:
             break
@@ -828,6 +902,7 @@ def _run_league_train(
             self_play_mask = prev_self_play_mask
 
         loadout_probs = compute_loadout_sampling_probs(
+            loadout_winrates=loadout_winrates if league_cfg.mode == "joint" else None,
             mode=league_cfg.mode,
             specialist_mask=league_cfg.specialist_mask,
             alpha=league_cfg.inverse_winrate_alpha,
@@ -841,9 +916,20 @@ def _run_league_train(
             sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
             cached_loadout_probs = loadout_probs_np
 
+        cur_block_sids = tuple(pool.snapshot_ids[int(i)] for i in block_indices)
         if prev_block_indices is not None and prev_self_play_mask is not None:
-            changed_blocks = (block_indices != prev_block_indices) | (
-                self_play_mask != prev_self_play_mask
+            sid_changed = (
+                np.array(
+                    [a != b for a, b in zip(cur_block_sids, prev_block_sids)],
+                    dtype=bool,
+                )
+                if prev_block_sids is not None
+                else np.zeros_like(self_play_mask, dtype=bool)
+            )
+            changed_blocks = (
+                (block_indices != prev_block_indices)
+                | (self_play_mask != prev_self_play_mask)
+                | sid_changed
             )
             if bool(np.any(changed_blocks)):
                 rng, k_reset = jax.random.split(rng)
@@ -855,6 +941,7 @@ def _run_league_train(
                 )
         prev_block_indices = block_indices.copy()
         prev_self_play_mask = self_play_mask.copy()
+        prev_block_sids = cur_block_sids
 
         opp_key = (tuple(int(i) for i in block_indices), pool.snapshot_ids)
         if sharded_block_opp is None or opp_key != cached_opp_key:
@@ -897,6 +984,39 @@ def _run_league_train(
             self_play_mask=self_play_mask,
             ema_decay=league_cfg.winrate_ema_decay,
         )
+        loadout_winrates = update_loadout_winrates(
+            loadout_winrates,
+            np.asarray(metrics["loadout_wins"], dtype=np.float64),
+            np.asarray(metrics["loadout_episodes"], dtype=np.float64),
+            ema_decay=league_cfg.winrate_ema_decay,
+        )
+
+        if (
+            args.pool_snapshot_interval_steps > 0
+            and steps_done % args.pool_snapshot_interval_steps == 0
+        ):
+            host_actor = jax.device_get(sharded_state.params.actor)
+            pool = insert_pool_snapshot(
+                pool,
+                host_actor,
+                snapshot_id=f"{mode_key}_step{steps_done}",
+                role=SLOT_ROLE_EXPLOITER if args.mode == "exploiter" else SLOT_ROLE_PFSP,
+                is_anchor=False,
+            )
+
+        if args.eval_interval_steps > 0 and steps_done % args.eval_interval_steps == 0:
+            host_eval_state = jax.device_get(sharded_state)
+            _run_inline_league_eval(
+                args,
+                host_eval_state.params.actor,
+                net_config=net_config,
+                env_config=env_config,
+                registry=registry,
+                step_num=int(host_eval_state.step),
+                last_metrics=last_metrics,
+                zero_nan_ok=zero_nan_ok,
+                output_path=None,
+            )
 
         if time.monotonic() - last_ckpt_time >= ckpt_interval_s:
             host_state = jax.device_get(sharded_state)
@@ -921,7 +1041,7 @@ def _run_league_train(
 
     steady_steps = max(1, steps_done - 1)
     steady_elapsed = max(1e-6, time.monotonic() - steady_start)
-    steady_sps = (steady_steps * total_envs * args.rollout_len) / steady_elapsed
+    steady_sps = (steady_steps * total_envs * rollout_len) / steady_elapsed
 
     host_state = jax.device_get(sharded_state)
     final_step = int(host_state.step)
@@ -937,7 +1057,11 @@ def _run_league_train(
         },
     )
 
-    snap_id = f"{mode_key}_{uuid.uuid4().hex[:8]}"
+    snap_id = (
+        args.snapshot_id.strip()
+        if args.snapshot_id and args.snapshot_id.strip()
+        else f"{mode_key}_{uuid.uuid4().hex[:8]}"
+    )
     snap_dir = args.work_dir / "snapshots" / snap_id
     snap_dir.mkdir(parents=True, exist_ok=True)
     save_actor_weights(
@@ -948,6 +1072,17 @@ def _run_league_train(
             "mode": args.mode,
             "specialist_mask": args.specialist_mask,
             "step": final_step,
+        },
+    )
+    save_checkpoint(
+        snap_dir,
+        host_state.params,
+        step=final_step,
+        metadata={
+            "snapshot_id": snap_id,
+            "mode": args.mode,
+            "specialist_mask": args.specialist_mask,
+            "steps_done": steps_done,
         },
     )
     save_checkpoint(
@@ -975,6 +1110,27 @@ def _run_league_train(
         and all(math.isfinite(val) for val in losses.values())
     )
 
+    if args.run_final_eval:
+        eval_filename = (
+            "specialist_eval.json" if args.mode == "specialist" else "joint_eval.json"
+        )
+        final_eval_path = args.work_dir / eval_filename
+        eval_payload = _run_inline_league_eval(
+            args,
+            host_state.params.actor,
+            net_config=net_config,
+            env_config=env_config,
+            registry=registry,
+            step_num=final_step,
+            last_metrics=last_metrics,
+            zero_nan_ok=zero_nan_ok,
+            output_path=final_eval_path,
+        )
+        if eval_payload is not None and final_eval_path.exists():
+            (snap_dir / eval_filename).write_text(
+                final_eval_path.read_text(encoding="utf-8"), encoding="utf-8"
+            )
+
     if registry is not None:
         remote_prefix = f"snapshots/{snap_id}"
         registry.upload_artifact_bundle(
@@ -997,8 +1153,9 @@ def _run_league_train(
                 "step": final_step,
                 "win_rate": round(win_rate, 4),
                 "remote_prefix": remote_prefix,
+                "is_anchor": bool(args.register_as_anchor or (args.mode == "joint")),
             },
-            is_anchor=(args.mode == "joint"),
+            is_anchor=bool(args.register_as_anchor or (args.mode == "joint")),
             is_exploiter=(args.mode == "exploiter"),
         )
 
@@ -1018,6 +1175,161 @@ def _run_league_train(
     return 0 if zero_nan_ok else 1
 
 
+def _load_specialist_anchors_from_registry(
+    args: argparse.Namespace,
+    net_config: NetworkConfig,
+    registry: LeagueRegistryClient | None,
+) -> tuple[dict[str, Any], dict[str, int]]:
+    """Load registered specialist anchor actors and their trained loadout masks."""
+    if registry is None:
+        return {}, {}
+    reg, _ = registry.load_registry()
+    active_anchors = set(reg.get("active_anchors", []))
+    template_actor = init_rl_params(jax.random.PRNGKey(args.seed), net_config).actor
+    cache_dir = args.work_dir / "eval_cache" / "anchors"
+    anchors: dict[str, Any] = {}
+    anchor_masks: dict[str, int] = {}
+    for sid, meta in _sorted_snapshot_items(reg):
+        if meta.get("mode") != "specialist":
+            continue
+        if not (bool(meta.get("is_anchor", False)) or sid in active_anchors):
+            continue
+        remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
+        if not remote_prefix:
+            continue
+        actor_path = _download_actor_from_registry(registry, remote_prefix, cache_dir / sid)
+        if actor_path is not None:
+            anchors[sid] = load_actor_weights(actor_path, template_actor)
+            if meta.get("specialist_mask") is not None:
+                anchor_masks[sid] = int(meta["specialist_mask"])
+    return anchors, anchor_masks
+
+
+def _run_inline_league_eval(
+    args: argparse.Namespace,
+    actor_params: Any,
+    *,
+    net_config: NetworkConfig,
+    env_config: EnvConfig,
+    registry: LeagueRegistryClient | None,
+    step_num: int,
+    last_metrics: dict[str, Any],
+    zero_nan_ok: bool,
+    output_path: Path | None = None,
+) -> dict[str, Any] | None:
+    from kinetix.rl.eval import evaluate_specialist_vs_dummy, evaluate_vs_anchors
+
+    if args.mode == "specialist":
+        report = evaluate_specialist_vs_dummy(
+            actor_params,
+            dummy_bot_action,
+            specialist_mask=args.specialist_mask,
+            net_config=net_config,
+            env_config=env_config,
+            matches_per_opponent=16,
+            max_ticks=args.eval_max_ticks,
+            seed=args.seed + step_num,
+        )
+        report["step"] = int(step_num)
+        _emit_json("specialist_eval", **report)
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return report
+
+    if args.mode == "joint":
+        anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action}
+        spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
+            args, net_config, registry
+        )
+        anchors.update(spec_anchors)
+        anchor_report = evaluate_vs_anchors(
+            actor_params,
+            anchors,
+            net_config=net_config,
+            env_config=env_config,
+            matches_per_anchor=8,
+            max_ticks=args.eval_max_ticks,
+            seed=args.seed + step_num,
+            anchor_masks=spec_masks,
+        )
+        value_loss = float(jnp.mean(last_metrics.get("value_loss", jnp.float32(0.0))))
+        entropy = float(jnp.mean(last_metrics.get("entropy", jnp.float32(0.0))))
+        payload = {
+            "step": int(step_num),
+            "value_loss": round(value_loss, 6),
+            "entropy": round(entropy, 6),
+            "zero_nan_ok": bool(zero_nan_ok),
+            **anchor_report,
+        }
+        _emit_json("joint_eval", **payload)
+        if output_path is not None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return payload
+
+    return None
+
+
+def _try_load_train_state_params(
+    path: Path,
+    template: RLParams,
+) -> RLParams | None:
+    if not path.exists():
+        return None
+    import flax.serialization as serialization
+
+    ts_template = TrainState(params=template, opt_state=None, step=jnp.int32(0))
+    try:
+        restored = serialization.from_bytes(ts_template, path.read_bytes())
+        return _cast_to_target_dtypes(restored.params, template)
+    except Exception:
+        try:
+            restored_p = serialization.from_bytes(template, path.read_bytes())
+            return _cast_to_target_dtypes(restored_p, template)
+        except Exception:
+            return None
+
+
+def _load_params_from_local_dir(dir_path: Path, template: RLParams) -> RLParams | None:
+    if (dir_path / "params.msgpack").exists() and (dir_path / "meta.json").exists():
+        return load_checkpoint(dir_path, template).params
+    if (dir_path / "checkpoint" / "params.msgpack").exists() and (
+        dir_path / "checkpoint" / "meta.json"
+    ).exists():
+        return load_checkpoint(dir_path / "checkpoint", template).params
+    ts_params = _try_load_train_state_params(dir_path / "train_state.msgpack", template)
+    if ts_params is not None:
+        return ts_params
+    if (dir_path / "actor.msgpack").exists():
+        _emit_json(
+            "eval_warning",
+            warning="critic_uninitialized",
+            path=str(dir_path / "actor.msgpack"),
+        )
+        actor = load_actor_weights(dir_path / "actor.msgpack", template.actor)
+        return RLParams(actor=actor, critic=template.critic)
+    return None
+
+
+def _download_train_state_from_registry(
+    registry: LeagueRegistryClient,
+    remote_prefix: str,
+    dest_dir: Path,
+) -> Path | None:
+    prefix = remote_prefix.strip("/")
+    try:
+        downloaded = registry.backend.download_file(
+            registry.repo_id,
+            f"{prefix}/train_state.msgpack",
+            dest_dir,
+            repo_type=registry.repo_type,
+        )
+        return downloaded if downloaded.exists() else None
+    except Exception:
+        return None
+
+
 def _load_eval_params(
     args: argparse.Namespace,
     net_config: NetworkConfig,
@@ -1026,29 +1338,65 @@ def _load_eval_params(
     template = init_rl_params(jax.random.PRNGKey(args.seed), net_config)
 
     if args.checkpoint_dir is not None:
-        if (args.checkpoint_dir / "params.msgpack").exists():
-            return load_checkpoint(args.checkpoint_dir, template).params
-        if (args.checkpoint_dir / "actor.msgpack").exists():
-            actor = load_actor_weights(args.checkpoint_dir / "actor.msgpack", template.actor)
-            return RLParams(actor=actor, critic=template.critic)
+        loaded = _load_params_from_local_dir(args.checkpoint_dir, template)
+        if loaded is not None:
+            return loaded
 
     if registry is not None:
         reg, _ = registry.load_registry()
         eval_cache = args.work_dir / "eval_cache"
-        for sid, meta in reversed(_sorted_snapshot_items(reg)):
+        snap_items = _sorted_snapshot_items(reg)
+        if args.snapshot_id:
+            candidates = [(sid, meta) for sid, meta in snap_items if sid == args.snapshot_id]
+        else:
+            eval_mode = getattr(args, "eval_mode", "joint")
+            if eval_mode != "any":
+                candidates = [
+                    (sid, meta)
+                    for sid, meta in reversed(snap_items)
+                    if meta.get("mode") == eval_mode
+                ]
+            else:
+                candidates = list(reversed(snap_items))
+
+        for sid, meta in candidates:
             remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
             if not remote_prefix:
                 continue
-            ckpt_dir = eval_cache / sid / "checkpoint"
+            sid_dir = eval_cache / sid
+            if _download_checkpoint_from_registry(registry, remote_prefix, sid_dir):
+                return load_checkpoint(sid_dir, template).params
+            ckpt_dir = sid_dir / "checkpoint"
             if _download_checkpoint_from_registry(registry, f"{remote_prefix}/checkpoint", ckpt_dir):
                 return load_checkpoint(ckpt_dir, template).params
-            actor_path = _download_actor_from_registry(registry, remote_prefix, eval_cache / sid)
+            ts_path = _download_train_state_from_registry(registry, remote_prefix, sid_dir)
+            if ts_path is not None:
+                ts_params = _try_load_train_state_params(ts_path, template)
+                if ts_params is not None:
+                    return ts_params
+            actor_path = _download_actor_from_registry(registry, remote_prefix, sid_dir)
             if actor_path is not None:
+                _emit_json(
+                    "eval_warning",
+                    warning="critic_uninitialized",
+                    snapshot_id=sid,
+                )
                 actor = load_actor_weights(actor_path, template.actor)
                 return RLParams(actor=actor, critic=template.critic)
 
+        eval_mode = getattr(args, "eval_mode", "joint")
+        if eval_mode != "any" and not args.snapshot_id:
+            latest_cache = eval_cache / f"latest_{eval_mode}"
+            if _download_checkpoint_from_registry(
+                registry, f"checkpoints/latest/{eval_mode}", latest_cache
+            ):
+                return load_checkpoint(latest_cache, template).params
+
     latest_root = args.work_dir / "checkpoints" / "latest"
     if latest_root.is_dir():
+        eval_mode = getattr(args, "eval_mode", "joint")
+        if eval_mode != "any" and (latest_root / eval_mode / "params.msgpack").exists():
+            return load_checkpoint(latest_root / eval_mode, template).params
         for candidate in sorted(latest_root.iterdir()):
             if candidate.is_dir() and (candidate / "params.msgpack").exists():
                 return load_checkpoint(candidate, template).params
@@ -1061,7 +1409,12 @@ def _run_eval_mode(
     mesh: Any,
     registry: LeagueRegistryClient | None,
 ) -> int:
-    from kinetix.rl.eval import curate_top_drama_replays, evaluate_15x15_round_robin
+    from kinetix.rl.eval import (
+        curate_top_drama_replays,
+        evaluate_15x15_round_robin,
+        evaluate_vs_anchors,
+    )
+    from kinetix.sim.env import make_element_masks_1v1
 
     t0 = time.monotonic()
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
@@ -1076,20 +1429,80 @@ def _run_eval_mode(
         max_ticks=args.eval_max_ticks,
         seed=args.seed,
     )
+    anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action}
+    spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
+        args, net_config, registry
+    )
+    anchors.update(spec_anchors)
+    anchor_report = evaluate_vs_anchors(
+        rl_params.actor,
+        anchors,
+        net_config=net_config,
+        env_config=env_config,
+        matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
+        max_ticks=args.eval_max_ticks,
+        seed=args.seed,
+        anchor_masks=spec_masks,
+    )
+
     eval_dict = eval_result.to_dict()
+    eval_dict["anchor_eval"] = anchor_report
     eval_report_path = args.work_dir / "eval_report.json"
     eval_report_path.write_text(json.dumps(eval_dict, indent=2), encoding="utf-8")
 
     replays_dir = args.work_dir / "curated_replays"
     replays_dir.mkdir(parents=True, exist_ok=True)
     opponent_specs = [
-        {"label": "self_play_fire_water", "actor_params": rl_params.actor},
-        {"label": "vs_dummy_bot", "policy_fn": dummy_bot_action},
+        {
+            "label": "spec_fire_vs_water",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(1, 2),
+        },
+        {
+            "label": "spec_earth_vs_air",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(4, 8),
+        },
+        {
+            "label": "hybrid_fe_vs_wa",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(5, 10),
+        },
+        {
+            "label": "hybrid_fw_vs_ea",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(3, 12),
+        },
+        {
+            "label": "avatar_vs_fire",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(15, 1),
+        },
+        {
+            "label": "avatar_vs_water",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(15, 2),
+        },
+        {
+            "label": "avatar_vs_earth",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(15, 4),
+        },
+        {
+            "label": "avatar_vs_air",
+            "actor_params": rl_params.actor,
+            "element_masks": make_element_masks_1v1(15, 8),
+        },
+        {
+            "label": "vs_dummy_bot",
+            "policy_fn": dummy_bot_action,
+            "element_masks": make_element_masks_1v1(15, 1),
+        },
     ]
     curated = curate_top_drama_replays(
         rl_params,
         opponent_specs,
-        top_k=3,
+        top_k=5,
         net_config=net_config,
         env_config=env_config,
         max_ticks=args.eval_max_ticks,

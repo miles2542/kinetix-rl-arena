@@ -34,6 +34,7 @@ def build_remote_script(
     if branch:
         clone_cmd.extend(["--branch", branch])
     clone_cmd.extend([repo_url, "/content/kinetix-rl-arena"])
+    fetch_branch = branch or "main"
 
     if custom_command:
         run_block = f"        _run({shlex.split(custom_command)!r}, cwd=repo_dir)"
@@ -143,7 +144,8 @@ def main() -> int:
         if not repo_dir.exists():
             _run({clone_cmd!r})
         else:
-            _run(["git", "pull", "--ff-only"], cwd=repo_dir)
+            _run(["git", "fetch", "origin", {fetch_branch!r}], cwd=repo_dir)
+            _run(["git", "checkout", "-B", {fetch_branch!r}, "FETCH_HEAD"], cwd=repo_dir)
 
         _install_deps_preserving_jax(repo_dir)
 {run_block}

@@ -114,15 +114,17 @@ def main() -> int:
     if hf_token:
         env["HF_TOKEN"] = hf_token
 
+    branch = env.get("KINETIX_BRANCH", "").strip()
     if not REPO_DIR.exists():
         clone_cmd = ["git", "clone", "--depth", "1"]
-        branch = env.get("KINETIX_BRANCH", "").strip()
         if branch:
             clone_cmd.extend(["--branch", branch])
         clone_cmd.extend([REPO_URL, str(REPO_DIR)])
         _run(clone_cmd, env=env)
     else:
-        _run(["git", "pull", "--ff-only"], cwd=REPO_DIR, env=env)
+        target_branch = branch or "main"
+        _run(["git", "fetch", "origin", target_branch], cwd=REPO_DIR, env=env)
+        _run(["git", "checkout", "-B", target_branch, "FETCH_HEAD"], cwd=REPO_DIR, env=env)
 
     _install_deps_preserving_jax(REPO_DIR, env)
 
