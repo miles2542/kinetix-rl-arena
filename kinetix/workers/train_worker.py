@@ -138,6 +138,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Insert learner actor snapshot into LeaguePool every N PPO updates (0 disables).",
     )
     parser.add_argument(
+        "--bc-warmstart-steps",
+        type=int,
+        default=0,
+        help="Optional behavioral cloning warm-start steps against dummy_bot_action on fresh runs.",
+    )
+    parser.add_argument(
         "--snapshot-id",
         type=str,
         default=None,
@@ -829,6 +835,27 @@ def _run_league_train(
     train_state, reg_data = _try_resume_train_state(
         args, train_state, registry, local_latest_dir, mode_key
     )
+    if args.bc_warmstart_steps > 0 and int(train_state.step) == 0:
+        from kinetix.rl.bc import bc_warmstart_actor
+
+        rng, bc_key = jax.random.split(rng)
+        bc_loadout_probs = compute_loadout_sampling_probs(
+            mode=league_cfg.mode,
+            specialist_mask=league_cfg.specialist_mask,
+            alpha=league_cfg.inverse_winrate_alpha,
+        )
+        bc_actor, bc_metrics = bc_warmstart_actor(
+            train_state.params.actor,
+            bc_key,
+            net_config=net_config,
+            env_config=env_config,
+            loadout_probs=bc_loadout_probs,
+            num_steps=args.bc_warmstart_steps,
+        )
+        train_state = train_state._replace(
+            params=train_state.params._replace(actor=bc_actor)
+        )
+        _emit_json("bc_warmstart", steps=args.bc_warmstart_steps, **bc_metrics)
     sharded_state = replicate_pytree(train_state, mesh)
     sharded_carry = _init_sharded_carry(
         carry_key,
@@ -869,16 +896,20 @@ def _run_league_train(
 
     loadout_winrates = np.full((15,), 0.5, dtype=np.float32)
 
+    from collections import deque
+
     prev_block_indices: np.ndarray | None = None
     prev_self_play_mask: np.ndarray | None = None
     prev_block_sids: tuple[str, ...] | None = None
-    refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "16")))
+    refresh_interval = max(1, int(os.environ.get("KINETIX_OPPONENT_REFRESH_INTERVAL", "64")))
     cached_opp_key: tuple[tuple[int, ...], tuple[str, ...]] | None = None
     cached_sp_mask: np.ndarray | None = None
     cached_loadout_probs: np.ndarray | None = None
     sharded_block_opp: Any = None
     sharded_sp_mask: Any = None
     sharded_loadout_probs: Any = None
+    total_episodes_completed = 0.0
+    ep_window: deque[tuple[float, float]] = deque(maxlen=20)
 
     while True:
         if args.max_steps is not None and steps_done >= args.max_steps:
@@ -939,6 +970,14 @@ def _run_league_train(
                     k_reset,
                     sharded_loadout_probs,
                 )
+        else:
+            rng, k_reset = jax.random.split(rng)
+            sharded_carry = block_reset_fn(
+                sharded_carry,
+                jnp.ones((active_blocks,), dtype=jnp.bool_),
+                k_reset,
+                sharded_loadout_probs,
+            )
         prev_block_indices = block_indices.copy()
         prev_self_play_mask = self_play_mask.copy()
         prev_block_sids = cur_block_sids
@@ -975,6 +1014,11 @@ def _run_league_train(
         steps_done += 1
         last_metrics = metrics
         zero_nan_ok = zero_nan_ok and _tree_all_finite(metrics)
+        step_eps = float(jnp.mean(metrics.get("episodes_finished", jnp.float32(0.0))))
+        step_wr = float(jnp.mean(metrics.get("win_rate", jnp.float32(0.0))))
+        total_episodes_completed += step_eps
+        if step_eps > 0.0:
+            ep_window.append((step_wr * step_eps, step_eps))
 
         pool = update_pool_winrates(
             pool,
@@ -1103,7 +1147,14 @@ def _run_league_train(
         for k, v in last_metrics.items()
         if "loss" in k or k in ("entropy", "approx_kl")
     }
-    win_rate = float(jnp.mean(last_metrics.get("win_rate", jnp.float32(0.0))))
+    win_eps = sum(e for _, e in ep_window)
+    win_wins = sum(w for w, _ in ep_window)
+    win_rate = (
+        (win_wins / win_eps)
+        if win_eps > 0.0
+        else float(jnp.mean(last_metrics.get("win_rate", jnp.float32(0.0))))
+    )
+    episodes_completed = int(round(total_episodes_completed))
     zero_nan_ok = (
         zero_nan_ok
         and _tree_all_finite(host_state.params)
@@ -1168,6 +1219,7 @@ def _run_league_train(
         compile_time_s=round(compile_time_s, 4),
         steady_state_steps_per_sec=round(steady_sps, 2),
         win_rate=round(win_rate, 4),
+        episodes_completed=episodes_completed,
         losses={k: round(v, 6) for k, v in losses.items()},
         zero_nan_ok=zero_nan_ok,
         snapshot_id=snap_id,

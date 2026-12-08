@@ -156,24 +156,43 @@ def test_conditional_range_tier_and_degenerate_head_gating() -> None:
         range_tier=jnp.array([2, 2], dtype=jnp.int32),
     )
 
-    def loss_fn(rt_logits: jnp.ndarray) -> tuple[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]]:
+    def lp_loss_fn(rt_logits: jnp.ndarray) -> tuple[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]]:
         pl = logits._replace(range_tier=rt_logits)
         lp, ent = evaluate_actions(pl, mask, act)
-        return jnp.sum(lp + ent), (lp, ent)
+        return jnp.sum(lp), (lp, ent)
 
-    (_, (lp_a, ent_a)), grad_rt = jax.value_and_grad(loss_fn, has_aux=True)(logits.range_tier)
-    # Non-ground row 0 must have EXACT 0 gradient on range_tier logits
-    assert jnp.all(grad_rt[0] == 0.0)
-    # Ground-targeted row 1 must have non-zero gradient
-    assert jnp.any(grad_rt[1] != 0.0)
+    (_, (lp_a, ent_a)), grad_rt_lp = jax.value_and_grad(lp_loss_fn, has_aux=True)(logits.range_tier)
+    # Non-ground row 0 must have EXACT 0 log_prob gradient on range_tier logits
+    assert jnp.all(grad_rt_lp[0] == 0.0)
+    # Ground-targeted row 1 must have non-zero log_prob gradient
+    assert jnp.any(grad_rt_lp[1] != 0.0)
 
-    # Perturbing range_tier logits or sampled range_tier must not change row 0 lp/ent
+    # Perturbing range_tier logits or sampled range_tier must not change row 0 lp
     act_alt = act._replace(range_tier=jnp.array([3, 2], dtype=jnp.int32))
-    lp_b, ent_b = evaluate_actions(
+    lp_b, _ = evaluate_actions(
         logits._replace(range_tier=logits.range_tier * 5.0), mask, act_alt
     )
     assert jnp.isclose(lp_a[0], lp_b[0], atol=0.0)
-    assert jnp.isclose(ent_a[0], ent_b[0], atol=0.0)
+
+    # When verb mask has zero ground-targeted verbs (p_ground == 0), range_tier entropy is also 0
+    no_ground_verb_mask = jnp.zeros((2, NUM_VERBS), dtype=jnp.bool_).at[:, VERB_FIRE_1].set(True)
+    mask_no_ground = mask._replace(verb=no_ground_verb_mask)
+    _, grad_rt_no_ground = jax.value_and_grad(
+        lambda rt: jnp.sum(evaluate_actions(logits._replace(range_tier=rt), mask_no_ground, act)[1])
+    )(logits.range_tier)
+    assert jnp.all(grad_rt_no_ground == 0.0)
+
+    # Verb logits must receive nonzero gradient from total_ent through p_ground * ungated_rt_ent.
+    # At uniform verb logits, d(verb_ent)/d(verb_logits) == 0, isolating the p_ground gradient.
+    def ent_wrt_verb(v_logits: jnp.ndarray) -> jnp.ndarray:
+        pl = logits._replace(verb=v_logits)
+        _, ent = evaluate_actions(pl, mask, act)
+        return jnp.sum(ent)
+
+    grad_verb = jax.grad(ent_wrt_verb)(logits.verb)
+    assert jnp.all(jnp.isfinite(grad_verb))
+    assert jnp.any(grad_verb[0] != 0.0)
+    assert jnp.any(grad_verb[1] != 0.0)
 
     # Degenerate single-valid-option mask on all heads -> exact 0.0 log_prob and entropy
     degen_mask = ActionMask(

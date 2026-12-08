@@ -420,3 +420,39 @@ def test_ppo_packed_forward_sequence_matches_unpacked_4slot(
         assert np.isclose(float(m_packed[k]), float(m_ref[k]), atol=1e-5), f"Mismatch on {k}"
     for g_p, g_r in zip(jax.tree.leaves(grads_packed), jax.tree.leaves(grads_ref), strict=True):
         assert np.allclose(np.asarray(g_p), np.asarray(g_r), atol=1e-5)
+
+
+def test_bc_warmstart_actor_reduces_loss_and_stays_finite() -> None:
+    from kinetix.rl.bc import bc_warmstart_actor
+
+    env_cfg = default_config(BALANCE_COMPETITIVE)
+    params = init_rl_params(jax.random.PRNGKey(5), TINY_NET)
+    loadout_probs = jnp.zeros((15,), dtype=jnp.float32).at[0].set(1.0)
+
+    params_0, m_early = bc_warmstart_actor(
+        params.actor,
+        jax.random.PRNGKey(6),
+        net_config=TINY_NET,
+        env_config=env_cfg,
+        loadout_probs=loadout_probs,
+        num_steps=2,
+        batch_envs=8,
+        rollout_len=8,
+        lr=3e-3,
+    )
+    params_20, m_later = bc_warmstart_actor(
+        params_0,
+        jax.random.PRNGKey(7),
+        net_config=TINY_NET,
+        env_config=env_cfg,
+        loadout_probs=loadout_probs,
+        num_steps=20,
+        batch_envs=8,
+        rollout_len=8,
+        lr=3e-3,
+    )
+    assert m_early["zero_nan_ok"]
+    assert m_later["zero_nan_ok"]
+    assert m_later["bc_loss"] < m_early["bc_loss"]
+    for leaf in jax.tree.leaves(params_20):
+        assert jnp.all(jnp.isfinite(leaf))

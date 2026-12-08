@@ -743,14 +743,17 @@ def evaluate_actions(
     verb_lp, verb_ent = _head_log_prob_and_entropy(logits.verb, mask.verb, action.verb)
     rt_lp, rt_ent = _head_log_prob_and_entropy(logits.range_tier, mask.range_tier, action.range_tier)
 
-    # Gate range_tier log-prob & entropy to 0.0 whenever sampled verb is NOT ground-targeted
+    # Gate range_tier log-prob to 0.0 whenever sampled verb is NOT ground-targeted
     safe_verb = jnp.clip(action.verb.astype(jnp.int32), 0, NUM_VERBS - 1)
     is_ground = VERB_IS_GROUND_TARGETED[safe_verb]
     rt_lp = jnp.where(is_ground, rt_lp, jnp.float32(0.0))
-    rt_ent = jnp.where(is_ground, rt_ent, jnp.float32(0.0))
+
+    # Weight range_tier entropy by analytical probability of selecting a ground-targeted verb
+    masked_probs_verb = masked_probs(logits.verb, mask.verb)
+    p_ground = jnp.sum(masked_probs_verb * VERB_IS_GROUND_TARGETED.astype(jnp.float32), axis=-1)
 
     total_lp = (move_lp + aim_lp + verb_lp + rt_lp).astype(jnp.float32)
-    total_ent = (move_ent + aim_ent + verb_ent + rt_ent).astype(jnp.float32)
+    total_ent = (move_ent + aim_ent + verb_ent + p_ground * rt_ent).astype(jnp.float32)
     return total_lp, total_ent
 
 
