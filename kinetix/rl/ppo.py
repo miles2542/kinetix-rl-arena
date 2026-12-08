@@ -333,7 +333,17 @@ def _ppo_update_epochs(
     adv_var = adv_sq_sum / safe_count
     norm_fighter_adv = (fighter_adv - adv_mean) / jnp.sqrt(adv_var + jnp.float32(1e-8))
 
-    grad_fn = jax.value_and_grad(_ppo_minibatch_loss, has_aux=True)
+    # Static FP16 loss scaling prevents backward cotangent underflow on T4 GPUs.
+    use_fp16_loss_scale = net_config.compute_dtype == "float16"
+    inv_loss_scale = jnp.float32(1.0 / 1024.0)
+
+    def _scaled_minibatch_loss(*args, **kwargs):
+        loss, aux = _ppo_minibatch_loss(*args, **kwargs)
+        if use_fp16_loss_scale:
+            loss = loss * jnp.float32(1024.0)
+        return loss, aux
+
+    grad_fn = jax.value_and_grad(_scaled_minibatch_loss, has_aux=True)
 
     def _epoch_step(carry, epoch_key):
         ts = carry
@@ -359,6 +369,8 @@ def _ppo_update_epochs(
                 axis_name=axis_name,
                 slots_per_team=slots_per_team,
             )
+            if use_fp16_loss_scale:
+                grads = jax.tree.map(lambda g: g.astype(jnp.float32) * inv_loss_scale, grads)
             if axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=axis_name)
                 metrics = jax.lax.pmean(metrics, axis_name=axis_name)
