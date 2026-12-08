@@ -378,3 +378,48 @@ def test_step_record_events_false_bit_exact_parity():
         assert not bool(jnp.any(info_fast.events.valid)), "record_events=False must emit no events"
         for a, b in zip(jax.tree.leaves(s_rec), jax.tree.leaves(s_fast)):
             assert bool(jnp.array_equal(a, b)), f"State leaf mismatch at tick {t}"
+
+
+def test_burn_dot_and_zone_damage_credit_attacker():
+    cfg = default_config()
+    s = reset(jax.random.PRNGKey(21), make_element_masks_1v1(0x01, 0x02), config=cfg)
+
+    # 1. Burn DoT attributed via ignited_src gives positive shaping credit to attacker (slot 0)
+    s_burn = s._replace(
+        fighters=s.fighters._replace(
+            ignited_ticks=s.fighters.ignited_ticks.at[2].set(jnp.int16(20)),
+            ignited_dps=s.fighters.ignited_dps.at[2].set(jnp.float32(10.0)),
+            ignited_src=s.fighters.ignited_src.at[2].set(jnp.int8(0)),
+        )
+    )
+    hp2_pre = float(s_burn.fighters.hp[2])
+    s_burn_next, r_burn, _, info_burn = step(s_burn, _act(), cfg, record_events=False)
+    dmg_burn = hp2_pre - float(s_burn_next.fighters.hp[2])
+    assert dmg_burn > 0.0
+    assert float(info_burn.damage_dealt[0]) > 0.0
+    assert np.isclose(float(info_burn.damage_dealt[0]), dmg_burn, atol=1e-5)
+    assert float(r_burn[0]) > 0.0
+
+    # 2. Fire trail zone attributes both zone_dot and ignited_src to zone owner (slot 0)
+    zones = spawn_zone(
+        s.zones,
+        jnp.bool_(True),
+        s.fighters.pos[2],
+        jnp.zeros((2,), dtype=jnp.float32),
+        jnp.float32(2.0),
+        jnp.float32(2.0),
+        jnp.uint8(ZONE_FIRE_TRAIL),
+        jnp.uint8(ELEM_FIRE),
+        jnp.int8(0),
+        jnp.int8(0),
+        jnp.int16(20),
+        jnp.float32(1.0),
+    )
+    s_zone = s._replace(zones=zones)
+    hp2_zone_pre = float(s_zone.fighters.hp[2])
+    s_zone_next, r_zone, _, info_zone = step(s_zone, _act(), cfg, record_events=False)
+    dmg_zone = hp2_zone_pre - float(s_zone_next.fighters.hp[2])
+    assert dmg_zone > 0.0
+    assert int(s_zone_next.fighters.ignited_src[2]) == 0
+    assert np.isclose(float(info_zone.damage_dealt[0]), dmg_zone, atol=1e-5)
+    assert float(r_zone[0]) > 0.0

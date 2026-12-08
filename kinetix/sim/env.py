@@ -1356,11 +1356,32 @@ def _step_jit(
     in_mist = jnp.any(enemy_zone & (zones.kind[None, :] == ZONE_MIST), axis=1)
     in_dust_devil = jnp.any(enemy_zone & (zones.kind[None, :] == ZONE_DUST_DEVIL), axis=1)
 
-    zone_dot = (
-        jnp.where(in_fire_trail, 6.0 * dt, 0.0)
-        + jnp.where(in_molten, 12.0 * dt, 0.0)
-        + jnp.where(in_dust_devil, 5.0 * dt, 0.0)
-    )
+    slot_ids = jnp.arange(MAX_FIGHTERS, dtype=jnp.int8)[None, :]
+
+    def _zone_attr(
+        kind_id: int, cond: jnp.ndarray, dmg_val: jnp.ndarray
+    ) -> tuple[jnp.ndarray, jnp.ndarray]:
+        match = enemy_zone & (zones.kind[None, :] == kind_id)
+        src_id = zones.owner_id[jnp.argmax(match, axis=1)]
+        credit = jnp.sum(
+            jnp.where(
+                (src_id[:, None] == slot_ids) & (src_id[:, None] >= 0) & cond[:, None],
+                dmg_val[:, None],
+                jnp.float32(0.0),
+            ),
+            axis=0,
+        )
+        return src_id, credit
+
+    ft_dmg = jnp.where(in_fire_trail, jnp.float32(6.0) * dt, jnp.float32(0.0))
+    molten_dmg = jnp.where(in_molten, jnp.float32(12.0) * dt, jnp.float32(0.0))
+    dd_dmg = jnp.where(in_dust_devil, jnp.float32(5.0) * dt, jnp.float32(0.0))
+    fire_trail_src, ft_credit = _zone_attr(ZONE_FIRE_TRAIL, in_fire_trail, ft_dmg)
+    _, molten_credit = _zone_attr(ZONE_MOLTEN, in_molten, molten_dmg)
+    _, dd_credit = _zone_attr(ZONE_DUST_DEVIL, in_dust_devil, dd_dmg)
+    zone_dot = ft_dmg + molten_dmg + dd_dmg
+    damage_dealt = damage_dealt + ft_credit + molten_credit + dd_credit
+
     in_vortex = enemy_zone & (zones.kind[None, :] == ZONE_VORTEX)
     pull_dir = -safe_normalize(zf_diff, axis=-1)
     vortex_pull = jnp.sum(jnp.where(in_vortex[:, :, None], pull_dir * 4.5 * dt, 0.0), axis=1)
@@ -1370,6 +1391,7 @@ def _step_jit(
         vel=f.vel.at[:, :2].add(vortex_pull),
         ignited_ticks=jnp.where(in_fire_trail, jnp.maximum(f.ignited_ticks, jnp.int16(25)), f.ignited_ticks),
         ignited_dps=jnp.where(in_fire_trail, jnp.maximum(f.ignited_dps, jnp.float32(4.0)), f.ignited_dps),
+        ignited_src=jnp.where(in_fire_trail, fire_trail_src, f.ignited_src),
         armored_ticks=jnp.where(in_molten, jnp.int16(0), f.armored_ticks),
         armor_reduction=jnp.where(in_molten, jnp.float32(0.0), f.armor_reduction),
         wet_ticks=jnp.where(in_water_wake | in_mist, jnp.maximum(f.wet_ticks, jnp.int16(25)), f.wet_ticks),
@@ -1414,6 +1436,15 @@ def _step_jit(
 
     ign_dmg = jnp.where(f.active & f.alive & (f.ignited_ticks > 0), f.ignited_dps * dt, 0.0)
     f = f._replace(hp=jnp.maximum(0.0, f.hp - ign_dmg))
+    ign_credit = jnp.sum(
+        jnp.where(
+            (f.ignited_src[:, None] == slot_ids) & (f.ignited_src[:, None] >= 0),
+            ign_dmg[:, None],
+            jnp.float32(0.0),
+        ),
+        axis=0,
+    )
+    damage_dealt = damage_dealt + ign_credit
 
     # Central Spirit Shrine
     next_tick = state.tick + 1
