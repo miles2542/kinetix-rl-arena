@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+
 import jax.numpy as jnp
 
 from kinetix.sim.arena import clamp_to_octagon, ground_height_at
@@ -167,11 +169,13 @@ def trigger_hit_reactions(
     ability_id: jnp.ndarray,
     power_scale: jnp.ndarray,
     reactions_count: jnp.ndarray,
+    record_events: bool = True,
 ) -> tuple[FighterState, ProjectileState, ZoneState, TickEvents, jnp.ndarray, jnp.ndarray]:
     """Evaluate fighter-hit cross-element reactions (STEAM_VEIL, MAGMA_FRACTURE, SHATTER, SQUALL).
 
     Returns updated (fighters, projectiles, zones, events, bonus_dmg, reactions_count).
     """
+    _append_event = functools.partial(append_event, record_events=record_events)
     dst_wet = fighters.wet_ticks[dst_id] > 0
     dst_chilled = fighters.chilled_ticks[dst_id] > 0
     dst_ignited = fighters.ignited_ticks[dst_id] > 0
@@ -205,7 +209,7 @@ def trigger_hit_reactions(
         ttl=jnp.int16(30),  # 1.5s
         power=power_scale,
     )
-    events = append_event(
+    events = _append_event(
         events,
         is_steam,
         EVENT_REACTION,
@@ -245,7 +249,7 @@ def trigger_hit_reactions(
         ttl=jnp.int16(60),  # 3.0s
         power=power_scale,
     )
-    events = append_event(
+    events = _append_event(
         events,
         is_magma_hit,
         EVENT_REACTION,
@@ -275,7 +279,7 @@ def trigger_hit_reactions(
             jnp.where(is_shatter, jnp.int16(0), fighters.chilled_ticks[dst_id])
         ),
     )
-    events = append_event(
+    events = _append_event(
         events,
         is_shatter,
         EVENT_REACTION,
@@ -305,7 +309,7 @@ def trigger_hit_reactions(
     projectiles = projectiles._replace(
         vel=jnp.where(in_squall_p[:, None], projectiles.vel * 0.55, projectiles.vel)
     )
-    events = append_event(
+    events = _append_event(
         events,
         is_squall,
         EVENT_REACTION,
@@ -339,8 +343,10 @@ def trigger_pillar_magma_fracture(
     ability_id: jnp.ndarray,
     power_scale: jnp.ndarray,
     reactions_count: jnp.ndarray,
+    record_events: bool = True,
 ) -> tuple[PillarState, ZoneState, TickEvents, jnp.ndarray]:
     """Melt a dynamic Earthen Pillar into a 3.0s MOLTEN lava zone (MAGMA_FRACTURE)."""
+    _append_event = functools.partial(append_event, record_events=record_events)
     is_dyn = pillars.active[pillar_idx] & (~pillars.is_static[pillar_idx])
     do_melt = cond & is_dyn
     p_pos = pillars.pos[pillar_idx]
@@ -362,10 +368,10 @@ def trigger_pillar_magma_fracture(
         ttl=jnp.int16(60),
         power=power_scale,
     )
-    events = append_event(
+    events = _append_event(
         events, do_melt, EVENT_PILLAR_BREAK, src_id, -1, ability_id, 0, 0.0, p_pos
     )
-    events = append_event(
+    events = _append_event(
         events,
         do_melt,
         EVENT_REACTION,
@@ -387,12 +393,14 @@ def process_world_element_reactions(
     pillars: PillarState,
     events: TickEvents,
     reactions_count: jnp.ndarray,
+    record_events: bool = True,
 ) -> tuple[FighterState, ProjectileState, ZoneState, TickEvents, jnp.ndarray]:
     """Process continuous zone/projectile/pillar world reactions each tick:
       - FIRESTORM (3): Air Vortex intersecting Fire projectile -> +50% radius, +25% speed, +35% dmg
       - SQUALL (5): Air Vortex intersecting MIST zone -> spreads Wet + 45% slow
       - DUST_DEVIL (6): Air Vortex overlapping dynamic Pillar or MOLTEN zone -> moving DUST_DEVIL
     """
+    _append_event = functools.partial(append_event, record_events=record_events)
     # 1. FIRESTORM: active ZONE_VORTEX vs active unboosted Fire projectiles
     is_vortex = zones.active & (zones.kind == ZONE_VORTEX)  # (16,)
     is_fire_proj = (
@@ -421,7 +429,7 @@ def process_world_element_reactions(
     fs_v_idx = first_vortex[fs_idx]
     fs_src = zones.owner_id[fs_v_idx]
     fs_pos = projectiles.pos[fs_idx]
-    events = append_event(
+    events = _append_event(
         events,
         any_firestorm,
         EVENT_REACTION,
@@ -484,7 +492,7 @@ def process_world_element_reactions(
         ttl=jnp.int16(60),  # 3.0s
         power=dd_power,
     )
-    events = append_event(
+    events = _append_event(
         events,
         any_dd,
         EVENT_REACTION,
@@ -526,7 +534,7 @@ def process_world_element_reactions(
     projectiles = projectiles._replace(
         vel=jnp.where(in_sq_p[:, None], projectiles.vel * 0.55, projectiles.vel)
     )
-    events = append_event(
+    events = _append_event(
         events,
         any_sq,
         EVENT_REACTION,

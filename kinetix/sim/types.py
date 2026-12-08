@@ -179,8 +179,12 @@ def append_event(
     reaction_id: int | jnp.ndarray,
     value: float | jnp.ndarray,
     pos: jnp.ndarray,
+    *,
+    record_events: bool = True,
 ) -> TickEvents:
     """Branchlessly append one event to the first free slot if cond is True."""
+    if not record_events:
+        return events
     free = ~events.valid
     has_free = jnp.any(free)
     slot = jnp.argmax(free)

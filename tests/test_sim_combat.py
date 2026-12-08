@@ -26,6 +26,7 @@ from kinetix.sim import (
     get_action_mask,
     loadout_name,
     make_element_masks_1v1,
+    make_element_masks_2v2,
     mask_int_to_bool4,
     reset,
     step,
@@ -350,3 +351,30 @@ def test_aim_mask_collapses_when_cannot_turn():
     mask1 = get_action_mask(s_blocked)
     assert int(jnp.sum(mask1.aim[0])) == 1 and bool(mask1.aim[0, 0])
     assert int(jnp.sum(mask1.aim[2])) == 1 and bool(mask1.aim[2, 0])
+
+
+def test_step_record_events_false_bit_exact_parity():
+    cfg = default_config()
+    s_rec = reset(
+        jax.random.PRNGKey(17),
+        make_element_masks_2v2(0x03, 0x05, 0x0A, 0x0C),
+        active_mask=jnp.array([True, True, True, True], dtype=jnp.bool_),
+        config=cfg,
+    )
+    s_fast = s_rec
+    key = jax.random.PRNGKey(99)
+    for t in range(40):
+        key, k_m, k_a, k_v, k_r = jax.random.split(key, 5)
+        act = Action(
+            move=jax.random.randint(k_m, (4,), 0, 9),
+            aim=jax.random.randint(k_a, (4,), 0, 64),
+            verb=jax.random.randint(k_v, (4,), 0, 10),
+            range_tier=jax.random.randint(k_r, (4,), 0, 3),
+        )
+        s_rec, r_rec, d_rec, _ = step(s_rec, act, cfg, record_events=True)
+        s_fast, r_fast, d_fast, info_fast = step(s_fast, act, cfg, record_events=False)
+        assert bool(jnp.array_equal(r_rec, r_fast)), f"Reward mismatch at tick {t}"
+        assert bool(jnp.array_equal(d_rec, d_fast)), f"Done mismatch at tick {t}"
+        assert not bool(jnp.any(info_fast.events.valid)), "record_events=False must emit no events"
+        for a, b in zip(jax.tree.leaves(s_rec), jax.tree.leaves(s_fast)):
+            assert bool(jnp.array_equal(a, b)), f"State leaf mismatch at tick {t}"

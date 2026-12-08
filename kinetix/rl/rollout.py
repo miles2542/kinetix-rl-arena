@@ -369,9 +369,9 @@ def collect_rollout(
                 slot_axis=1,
             )
 
-        next_state, rewards, done, _info = jax.vmap(step, in_axes=(0, 0, None))(
-            c.env_state, action, env_config
-        )
+        next_state, rewards, done, _info = jax.vmap(
+            lambda s, a, cfg: step(s, a, cfg, record_events=False), in_axes=(0, 0, None)
+        )(c.env_state, action, env_config)
 
         slot_alive = c.env_state.fighters.active & c.env_state.fighters.alive
         learner_mask = slot_alive if train_both_teams else (is_learner_slot & slot_alive)
