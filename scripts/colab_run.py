@@ -67,7 +67,22 @@ from pathlib import Path
 
 
 def _run(cmd: list[str], cwd: Path | None = None) -> None:
-    subprocess.run(cmd, cwd=cwd, check=True)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    ret = proc.wait()
+    if ret != 0:
+        raise subprocess.CalledProcessError(ret, cmd)
 
 
 def _installed_jax_pins() -> tuple[str | None, list[str]]:
@@ -118,15 +133,24 @@ def _install_deps_preserving_jax(repo_dir: Path) -> None:
                 cwd=repo_dir,
             )
 
-        if importlib_util.find_spec("flax") is None:
+        flax_ok = (
+            importlib_util.find_spec("flax") is not None
+            and subprocess.run(
+                [sys.executable, "-c", "import flax.linen; from flax.core.tracers import current_trace; current_trace()"],
+                capture_output=True,
+                text=True,
+            ).returncode
+            == 0
+        )
+        if not flax_ok:
             try:
                 _run(
-                    [sys.executable, "-m", "pip", "install", "-q", *constraint_args, "flax"],
+                    [sys.executable, "-m", "pip", "install", "-q", "-U", *constraint_args, "flax"],
                     cwd=repo_dir,
                 )
             except subprocess.CalledProcessError:
                 _run(
-                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "flax"],
+                    [sys.executable, "-m", "pip", "install", "-q", "-U", "--no-deps", "flax"],
                     cwd=repo_dir,
                 )
 
