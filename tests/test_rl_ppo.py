@@ -10,10 +10,19 @@ import numpy as np
 import pytest
 
 from kinetix.replay.codec import load_kxr
-from kinetix.rl.networks import KXR_ATTN_NONE_ID, KXR_ATTN_SHRINE_ID, NetworkConfig, init_rl_params
+from kinetix.rl.networks import (
+    KXR_ATTN_NONE_ID,
+    KXR_ATTN_SHRINE_ID,
+    EntityAttentionActor,
+    NetworkConfig,
+    PrivilegedCTDECritic,
+    evaluate_actions,
+    init_rl_params,
+)
 from kinetix.rl.ppo import (
     PPOConfig,
     _compute_batch_targets,
+    _ppo_minibatch_loss,
     compute_gae,
     create_device_mesh,
     create_train_state,
@@ -243,3 +252,169 @@ def test_2v2_team_target_ignores_dead_teammate() -> None:
     assert np.isclose(float(team_returns[0, 0, 0]), 2.0, atol=1e-6)
     assert np.isclose(float(team_returns[0, 0, 1]), -1.0, atol=1e-6)
     assert np.isclose(float(fighter_adv[0, 0, 0]), 2.0, atol=1e-6)
+
+
+def _unpacked_4slot_ppo_loss(
+    params,
+    mb_transitions: Transition,
+    mb_init_actor_carry: jnp.ndarray,
+    mb_init_critic_carry: jnp.ndarray,
+    mb_norm_adv: jnp.ndarray,
+    mb_team_returns: jnp.ndarray,
+    *,
+    net_config: NetworkConfig,
+    ppo_config: PPOConfig,
+):
+    actor = EntityAttentionActor(config=net_config)
+    critic = PrivilegedCTDECritic(config=net_config)
+    mb_size = mb_init_critic_carry.shape[0]
+
+    def _step(carries, t_slice):
+        a_carry, c_carry = carries
+        obs_t, cstate_t, amask_t, act_t, prev_done_t = t_slice
+        prev_done_f = jnp.broadcast_to(prev_done_t[:, None], (mb_size, 4))
+        a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f)
+        new_lp, ent = evaluate_actions(a_out.logits, amask_t, act_t)
+        new_val, new_c_carry = critic.apply(params.critic, cstate_t, c_carry, prev_done_t)
+        return (a_out.carry, new_c_carry), (new_lp, ent, new_val)
+
+    _, (new_log_probs, entropies, new_values) = jax.lax.scan(
+        _step,
+        (mb_init_actor_carry, mb_init_critic_carry),
+        (
+            mb_transitions.obs,
+            mb_transitions.critic_state,
+            mb_transitions.action_mask,
+            mb_transitions.action,
+            mb_transitions.prev_done,
+        ),
+    )
+
+    mask_f = mb_transitions.learner_mask.astype(jnp.float32)
+    denom = jnp.maximum(jnp.sum(mask_f), jnp.float32(1.0))
+    log_ratio = jnp.clip(new_log_probs - mb_transitions.log_prob, -20.0, 20.0)
+    ratio = jnp.exp(log_ratio)
+    pg_loss1 = -mb_norm_adv * ratio
+    pg_loss2 = -mb_norm_adv * jnp.clip(
+        ratio, 1.0 - ppo_config.clip_eps, 1.0 + ppo_config.clip_eps
+    )
+    policy_loss = jnp.sum(jnp.maximum(pg_loss1, pg_loss2) * mask_f) / denom
+    entropy_mean = jnp.sum(entropies * mask_f) / denom
+
+    old_values = mb_transitions.values.astype(jnp.float32)
+    new_values = new_values.astype(jnp.float32)
+    v_clipped = old_values + jnp.clip(
+        new_values - old_values, -ppo_config.vf_clip_eps, ppo_config.vf_clip_eps
+    )
+    value_loss = jnp.float32(0.5) * jnp.mean(
+        jnp.maximum((new_values - mb_team_returns) ** 2, (v_clipped - mb_team_returns) ** 2)
+    )
+    total_loss = (
+        policy_loss
+        + jnp.float32(ppo_config.vf_coef) * value_loss
+        - jnp.float32(ppo_config.ent_coef) * entropy_mean
+    ).astype(jnp.float32)
+    return total_loss, {
+        "total_loss": total_loss,
+        "policy_loss": policy_loss,
+        "value_loss": value_loss,
+        "entropy": entropy_mean,
+    }
+
+
+@pytest.mark.parametrize("train_both_teams", [False, True])
+@pytest.mark.parametrize("slots_per_team", [1, 2])
+def test_ppo_packed_forward_sequence_matches_unpacked_4slot(
+    train_both_teams: bool,
+    slots_per_team: int,
+) -> None:
+    env_cfg = default_config(BALANCE_COMPETITIVE)
+    params = init_rl_params(jax.random.PRNGKey(11), TINY_NET)
+    opp_actor = init_rl_params(jax.random.PRNGKey(22), TINY_NET).actor
+    active_mask = (
+        jnp.array([True, False, True, False], dtype=jnp.bool_)
+        if slots_per_team == 1
+        else jnp.array([True, True, True, True], dtype=jnp.bool_)
+    )
+    num_envs = 4
+    rollout_len = 6
+    carry = init_rollout_carry(
+        jax.random.PRNGKey(33),
+        num_envs,
+        TINY_NET,
+        env_cfg,
+        active_mask=active_mask,
+        use_team_symmetry=True,
+    )
+    # Use non-zero initial actor carry to verify carry packing and mid-rollout reset zeroing
+    carry = carry._replace(
+        actor_carry=jax.random.normal(jax.random.PRNGKey(44), carry.actor_carry.shape),
+        critic_carry=jax.random.normal(jax.random.PRNGKey(45), carry.critic_carry.shape),
+    )
+    _, batch = collect_rollout(
+        carry,
+        params,
+        opp_actor,
+        rollout_len=rollout_len,
+        net_config=TINY_NET,
+        env_config=env_cfg,
+        active_mask=active_mask,
+        use_team_symmetry=True,
+        train_both_teams=train_both_teams,
+    )
+
+    # Inject a mid-rollout episode reset at t=2 with learner_team flip at t=3..5
+    tr = batch.transitions
+    new_done = tr.done.at[2, :].set(True)
+    new_prev_done = tr.prev_done.at[3, :].set(True)
+    flipped_team = jnp.int8(1) - tr.learner_team[0]
+    new_learner_team = tr.learner_team.at[3:].set(flipped_team[None, :])
+    slot_alive = tr.active_mask & tr.alive_mask
+    if train_both_teams:
+        new_learner_mask = slot_alive
+    else:
+        new_learner_mask = (tr.team_id == new_learner_team[:, :, None]) & slot_alive
+    tr = tr._replace(
+        done=new_done,
+        prev_done=new_prev_done,
+        learner_team=new_learner_team,
+        learner_mask=new_learner_mask,
+    )
+    batch = batch._replace(transitions=tr)
+
+    ppo_cfg = PPOConfig(
+        num_envs=num_envs,
+        rollout_len=rollout_len,
+        num_minibatches=1,
+        num_epochs=1,
+        train_both_teams=train_both_teams,
+    )
+    fighter_adv, team_returns = _compute_batch_targets(batch, ppo_cfg)
+
+    (loss_packed, m_packed), grads_packed = jax.value_and_grad(_ppo_minibatch_loss, has_aux=True)(
+        params,
+        batch.transitions,
+        batch.init_actor_carry,
+        batch.init_critic_carry,
+        fighter_adv,
+        team_returns,
+        net_config=TINY_NET,
+        ppo_config=ppo_cfg,
+        slots_per_team=slots_per_team,
+    )
+    (loss_ref, m_ref), grads_ref = jax.value_and_grad(_unpacked_4slot_ppo_loss, has_aux=True)(
+        params,
+        batch.transitions,
+        batch.init_actor_carry,
+        batch.init_critic_carry,
+        fighter_adv,
+        team_returns,
+        net_config=TINY_NET,
+        ppo_config=ppo_cfg,
+    )
+
+    assert np.isclose(float(loss_packed), float(loss_ref), atol=1e-5)
+    for k in ("total_loss", "policy_loss", "value_loss", "entropy"):
+        assert np.isclose(float(m_packed[k]), float(m_ref[k]), atol=1e-5), f"Mismatch on {k}"
+    for g_p, g_r in zip(jax.tree.leaves(grads_packed), jax.tree.leaves(grads_ref), strict=True):
+        assert np.allclose(np.asarray(g_p), np.asarray(g_r), atol=1e-5)

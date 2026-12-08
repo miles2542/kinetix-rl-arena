@@ -493,3 +493,67 @@ def test_reset_switched_blocks() -> None:
     assert np.all(np.asarray(sharded_reset.env_state.tick)[:, changed_envs] == 0)
     assert np.all(np.asarray(sharded_reset.env_state.tick)[:, ~changed_envs] == 3)
     assert np.all(np.asarray(sharded_reset.opp_actor_carry)[:, changed_envs] == 0.0)
+
+
+@pytest.mark.parametrize("is_2v2", [False, True])
+def test_collect_league_rollout_1v1_and_2v2_parity_and_zero_nans(is_2v2: bool) -> None:
+    env_cfg = default_config(BALANCE_COMPETITIVE)
+    learner_params = init_rl_params(jax.random.PRNGKey(0), TINY_NET)
+    opp_params = init_rl_params(jax.random.PRNGKey(1), TINY_NET).actor
+    active_mask = (
+        jnp.array([True, True, True, True], dtype=jnp.bool_)
+        if is_2v2
+        else jnp.array([True, False, True, False], dtype=jnp.bool_)
+    )
+
+    num_envs = 4
+    k_blocks = 2
+    carry = init_rollout_carry(
+        jax.random.PRNGKey(55),
+        num_envs,
+        TINY_NET,
+        env_cfg,
+        active_mask=active_mask,
+        use_team_symmetry=True,
+    )
+    _, ref_batch = collect_rollout(
+        carry,
+        learner_params,
+        opp_params,
+        rollout_len=4,
+        net_config=TINY_NET,
+        env_config=env_cfg,
+        active_mask=active_mask,
+        use_team_symmetry=True,
+    )
+
+    block_opp_params = stack_actor_params([opp_params], k_blocks)
+    sp_mask = jnp.zeros((k_blocks,), dtype=jnp.bool_)
+    loadout_probs = compute_loadout_sampling_probs(mode="joint")
+    _, league_batch, metrics = collect_league_rollout(
+        carry,
+        learner_params,
+        block_opp_params,
+        sp_mask,
+        loadout_probs,
+        rollout_len=4,
+        net_config=TINY_NET,
+        env_config=env_cfg,
+        active_mask=active_mask,
+        use_team_symmetry=True,
+    )
+
+    assert np.allclose(
+        np.asarray(league_batch.transitions.log_prob[0]),
+        np.asarray(ref_batch.transitions.log_prob[0]),
+        atol=1e-6,
+    )
+    assert np.allclose(
+        np.asarray(league_batch.transitions.values[0]),
+        np.asarray(ref_batch.transitions.values[0]),
+        atol=1e-6,
+    )
+    for leaf in jax.tree.leaves(league_batch):
+        assert jnp.all(jnp.isfinite(leaf))
+    for v in metrics.values():
+        assert jnp.all(jnp.isfinite(v))

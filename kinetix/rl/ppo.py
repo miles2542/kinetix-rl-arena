@@ -25,6 +25,9 @@ from kinetix.rl.rollout import (
     RolloutCarry,
     Transition,
     collect_rollout,
+    gather_1v1_both_slots,
+    gather_team_slots,
+    slots_per_team_from_active_mask,
 )
 from kinetix.sim.config import MAX_FIGHTERS, EnvConfig
 
@@ -170,35 +173,80 @@ def _ppo_minibatch_loss(
     net_config: NetworkConfig,
     ppo_config: PPOConfig,
     axis_name: str | None = None,
+    slots_per_team: int = 1,
 ) -> tuple[jnp.ndarray, dict[str, jnp.ndarray]]:
     """Sequence-preserving recurrent PPO loss over a minibatch of shape (T, M, ...)."""
     actor = EntityAttentionActor(config=net_config)
     critic = PrivilegedCTDECritic(config=net_config)
+    seq_len = mb_transitions.prev_done.shape[0]
     mb_size = mb_init_critic_carry.shape[0]
 
-    def _recompute_step(carries, t_slice):
-        a_carry, c_carry = carries
-        obs_t, cstate_t, amask_t, act_t, prev_done_t = t_slice
-
-        prev_done_f = jnp.broadcast_to(prev_done_t[:, None], (mb_size, MAX_FIGHTERS))
-        a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f)
-        new_lp, ent = evaluate_actions(a_out.logits, amask_t, act_t)
-        new_val, new_c_carry = critic.apply(params.critic, cstate_t, c_carry, prev_done_t)
-        return (a_out.carry, new_c_carry), (new_lp, ent, new_val)
-
-    _, (new_log_probs, entropies, new_values) = jax.lax.scan(
-        _recompute_step,
-        (mb_init_actor_carry, mb_init_critic_carry),
-        (
-            mb_transitions.obs,
-            mb_transitions.critic_state,
-            mb_transitions.action_mask,
-            mb_transitions.action,
-            mb_transitions.prev_done,
-        ),
+    new_values, _ = critic.apply(
+        params.critic,
+        mb_transitions.critic_state,
+        mb_init_critic_carry,
+        mb_transitions.prev_done,
+        method=PrivilegedCTDECritic.forward_sequence,
     )
 
-    mask_f = mb_transitions.learner_mask.astype(jnp.float32)  # (T, M, 4)
+    if not ppo_config.train_both_teams:
+        packed_obs = gather_team_slots(
+            mb_transitions.obs, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_amask = gather_team_slots(
+            mb_transitions.action_mask, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_act = gather_team_slots(
+            mb_transitions.action, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_old_lp = gather_team_slots(
+            mb_transitions.log_prob, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_adv = gather_team_slots(
+            mb_norm_adv, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_mask = gather_team_slots(
+            mb_transitions.learner_mask, mb_transitions.learner_team, slots_per_team, slot_axis=2
+        )
+        packed_init_a_carry = gather_team_slots(
+            mb_init_actor_carry, mb_transitions.learner_team[0], slots_per_team, slot_axis=1
+        )
+        prev_done_seq = jnp.broadcast_to(
+            mb_transitions.prev_done[:, :, None], (seq_len, mb_size, slots_per_team)
+        )
+    elif slots_per_team == 1:
+        packed_obs = gather_1v1_both_slots(mb_transitions.obs, slot_axis=2)
+        packed_amask = gather_1v1_both_slots(mb_transitions.action_mask, slot_axis=2)
+        packed_act = gather_1v1_both_slots(mb_transitions.action, slot_axis=2)
+        packed_old_lp = gather_1v1_both_slots(mb_transitions.log_prob, slot_axis=2)
+        packed_adv = gather_1v1_both_slots(mb_norm_adv, slot_axis=2)
+        packed_mask = gather_1v1_both_slots(mb_transitions.learner_mask, slot_axis=2)
+        packed_init_a_carry = gather_1v1_both_slots(mb_init_actor_carry, slot_axis=1)
+        prev_done_seq = jnp.broadcast_to(
+            mb_transitions.prev_done[:, :, None], (seq_len, mb_size, 2)
+        )
+    else:
+        packed_obs = mb_transitions.obs
+        packed_amask = mb_transitions.action_mask
+        packed_act = mb_transitions.action
+        packed_old_lp = mb_transitions.log_prob
+        packed_adv = mb_norm_adv
+        packed_mask = mb_transitions.learner_mask
+        packed_init_a_carry = mb_init_actor_carry
+        prev_done_seq = jnp.broadcast_to(
+            mb_transitions.prev_done[:, :, None], (seq_len, mb_size, MAX_FIGHTERS)
+        )
+
+    a_out = actor.apply(
+        params.actor,
+        packed_obs,
+        packed_init_a_carry,
+        prev_done_seq,
+        method=EntityAttentionActor.forward_sequence,
+    )
+    new_log_probs, entropies = evaluate_actions(a_out.logits, packed_amask, packed_act)
+
+    mask_f = packed_mask.astype(jnp.float32)  # (T, M, S)
     local_count = jnp.sum(mask_f)
     if axis_name is not None:
         # Weight actor/entropy terms by global living-learner sample count so pmean(grads)
@@ -209,11 +257,11 @@ def _ppo_minibatch_loss(
     else:
         denom = jnp.maximum(local_count, jnp.float32(1.0))
 
-    log_ratio = jnp.clip(new_log_probs - mb_transitions.log_prob, -20.0, 20.0)
+    log_ratio = jnp.clip(new_log_probs - packed_old_lp, -20.0, 20.0)
     ratio = jnp.exp(log_ratio)
 
-    pg_loss1 = -mb_norm_adv * ratio
-    pg_loss2 = -mb_norm_adv * jnp.clip(
+    pg_loss1 = -packed_adv * ratio
+    pg_loss2 = -packed_adv * jnp.clip(
         ratio, 1.0 - ppo_config.clip_eps, 1.0 + ppo_config.clip_eps
     )
     policy_loss = jnp.sum(jnp.maximum(pg_loss1, pg_loss2) * mask_f) / denom
@@ -260,6 +308,7 @@ def _ppo_update_epochs(
     ppo_config: PPOConfig,
     tx: optax.GradientTransformation,
     axis_name: str | None = None,
+    slots_per_team: int = 1,
 ) -> tuple[TrainState, dict[str, jnp.ndarray]]:
     """Run num_epochs of sequence-chunked minibatch PPO updates (with optional pmean)."""
     fighter_adv, team_returns = _compute_batch_targets(batch, ppo_config)
@@ -308,6 +357,7 @@ def _ppo_update_epochs(
                 net_config=net_config,
                 ppo_config=ppo_config,
                 axis_name=axis_name,
+                slots_per_team=slots_per_team,
             )
             if axis_name is not None:
                 grads = jax.lax.pmean(grads, axis_name=axis_name)
@@ -362,6 +412,7 @@ def make_ppo_train_step(
 ):
     """Build a single-device @jax.jit PPO train step taking (train_state, rollout_carry, opponent_params)."""
     configure_jax_fp32()
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
 
     @jax.jit
     def _train_step(
@@ -392,6 +443,7 @@ def make_ppo_train_step(
             ppo_config=ppo_config,
             tx=tx,
             axis_name=None,
+            slots_per_team=slots_per_team,
         )
         return new_ts, new_carry, metrics
 
@@ -435,6 +487,7 @@ def make_sharded_train_step(
       - opponent_params: replicated P()
     """
     configure_jax_fp32()
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
 
     def _per_device_step(
         train_state: TrainState,
@@ -469,6 +522,7 @@ def make_sharded_train_step(
             ppo_config=ppo_config,
             tx=tx,
             axis_name="devices",
+            slots_per_team=slots_per_team,
         )
         new_carry_sharded = jax.tree.map(lambda x: jnp.expand_dims(x, axis=0), new_local_carry)
         return new_ts, new_carry_sharded, metrics

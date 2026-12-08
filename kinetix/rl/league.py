@@ -20,7 +20,15 @@ from kinetix.rl.networks import (
     sample_action,
 )
 from kinetix.rl.ppo import PPOConfig, TrainState, _ppo_update_epochs
-from kinetix.rl.rollout import RolloutBatch, RolloutCarry, Transition, _where_batch
+from kinetix.rl.rollout import (
+    RolloutBatch,
+    RolloutCarry,
+    Transition,
+    _where_batch,
+    gather_team_slots,
+    scatter_team_slots,
+    slots_per_team_from_active_mask,
+)
 from kinetix.sim.config import MAX_FIGHTERS, EnvConfig
 from kinetix.sim.env import reset, step
 from kinetix.sim.obs import build_actor_observation, build_critic_state, get_action_mask
@@ -325,6 +333,7 @@ def reset_switched_blocks(
     if active_mask is None:
         active_mask = jnp.array([True, False, True, False], dtype=jnp.bool_)
 
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
     num_envs = carry.prev_done.shape[0]
     changed_b = jnp.asarray(changed_blocks, dtype=jnp.bool_)
     num_blocks = changed_b.shape[0]
@@ -420,6 +429,7 @@ def collect_league_rollout(
     if active_mask is None:
         active_mask = jnp.array([True, False, True, False], dtype=jnp.bool_)
 
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
     num_envs = carry.prev_done.shape[0]
     num_blocks = self_play_mask.shape[0]
     if num_envs % num_blocks != 0:
@@ -469,19 +479,31 @@ def collect_league_rollout(
         cstate = jax.vmap(build_critic_state, in_axes=(0, None))(c.env_state, env_config)
         amask = jax.vmap(get_action_mask)(c.env_state)
 
-        prev_done_f = jnp.broadcast_to(c.prev_done[:, None], (num_envs, MAX_FIGHTERS))
-        learner_out = actor.apply(learner_params.actor, obs, c.actor_carry, prev_done_f)
-        learner_act, learner_lp, _ = sample_action(k_act, learner_out.logits, amask)
+        prev_done_s = jnp.broadcast_to(c.prev_done[:, None], (num_envs, slots_per_team))
+        learner_obs = gather_team_slots(obs, c.learner_team, slots_per_team, slot_axis=1)
+        learner_amask = gather_team_slots(amask, c.learner_team, slots_per_team, slot_axis=1)
+        learner_a_carry = gather_team_slots(
+            c.actor_carry, c.learner_team, slots_per_team, slot_axis=1
+        )
+        learner_out = actor.apply(
+            learner_params.actor, learner_obs, learner_a_carry, prev_done_s
+        )
+        learner_act_s, learner_lp_s, _ = sample_action(k_act, learner_out.logits, learner_amask)
 
         values, new_critic_carry = critic.apply(
             learner_params.critic, cstate, c.critic_carry, c.prev_done
         )
 
-        # Partition opponent inputs into (K, envs_per_slot, ...) for contiguous vmap
-        obs_k = jax.tree.map(_to_blocks, obs)
-        opp_carry_k = _to_blocks(c.opp_actor_carry)
-        prev_done_k = _to_blocks(prev_done_f)
-        amask_k = jax.tree.map(_to_blocks, amask)
+        # Partition opponent inputs into (K, envs_per_slot, S, ...) for contiguous vmap
+        opp_team = jnp.int8(1) - c.learner_team
+        opp_obs = gather_team_slots(obs, opp_team, slots_per_team, slot_axis=1)
+        opp_amask = gather_team_slots(amask, opp_team, slots_per_team, slot_axis=1)
+        opp_carry = gather_team_slots(c.opp_actor_carry, opp_team, slots_per_team, slot_axis=1)
+
+        obs_k = jax.tree.map(_to_blocks, opp_obs)
+        opp_carry_k = _to_blocks(opp_carry)
+        prev_done_k = _to_blocks(prev_done_s)
+        amask_k = jax.tree.map(_to_blocks, opp_amask)
         opp_keys = jax.random.split(k_opp, num_blocks)
 
         opp_act_k, new_opp_carry_k = jax.vmap(_block_opp_step)(
@@ -492,15 +514,34 @@ def collect_league_rollout(
             amask_k,
             opp_keys,
         )
-        opp_act = jax.tree.map(_from_blocks, opp_act_k)
-        new_opp_carry = _from_blocks(new_opp_carry_k)
+        opp_act_s = jax.tree.map(_from_blocks, opp_act_k)
+        new_opp_carry_s = _from_blocks(new_opp_carry_k)
 
-        is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
-        action = jax.tree.map(
-            lambda a, b: jnp.where(is_learner_slot, a, b),
-            learner_act,
-            opp_act,
+        action = scatter_team_slots(
+            learner_act_s, opp_act_s, c.learner_team, slots_per_team, slot_axis=1
         )
+        learner_lp = scatter_team_slots(
+            learner_lp_s,
+            jnp.zeros_like(learner_lp_s),
+            c.learner_team,
+            slots_per_team,
+            slot_axis=1,
+        )
+        next_actor_carry = scatter_team_slots(
+            learner_out.carry,
+            jnp.zeros_like(learner_out.carry),
+            c.learner_team,
+            slots_per_team,
+            slot_axis=1,
+        )
+        new_opp_carry = scatter_team_slots(
+            jnp.zeros_like(new_opp_carry_s),
+            new_opp_carry_s,
+            c.learner_team,
+            slots_per_team,
+            slot_axis=1,
+        )
+        is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
 
         next_state, rewards, done, _info = jax.vmap(step, in_axes=(0, 0, None))(
             c.env_state, action, env_config
@@ -556,7 +597,7 @@ def collect_league_rollout(
 
         next_carry = RolloutCarry(
             env_state=next_env_state,
-            actor_carry=learner_out.carry,
+            actor_carry=next_actor_carry,
             opp_actor_carry=new_opp_carry,
             critic_carry=new_critic_carry,
             prev_done=done,
@@ -607,6 +648,7 @@ def make_sharded_league_train_step(
 ):
     """Build a JIT-compiled jax.shard_map league PPO train step across ('devices',)."""
     configure_jax_fp32()
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
 
     def _per_device_step(
         train_state: TrainState,
@@ -641,6 +683,7 @@ def make_sharded_league_train_step(
             ppo_config=ppo_config,
             tx=tx,
             axis_name="devices",
+            slots_per_team=slots_per_team,
         )
         metrics["block_wins"] = jax.lax.psum(rollout_metrics["block_wins"], axis_name="devices")
         metrics["block_episodes"] = jax.lax.psum(

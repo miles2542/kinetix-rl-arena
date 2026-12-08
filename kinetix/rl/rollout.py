@@ -169,6 +169,82 @@ def init_rollout_carry(
     )
 
 
+def slots_per_team_from_active_mask(active_mask: Any | None) -> int:
+    """Infer static slots_per_team (1 for 1v1, 2 for 2v2) from active_mask."""
+    if active_mask is None:
+        return 1
+    if isinstance(active_mask, jax.core.Tracer):
+        return 2
+    arr = np.asarray(active_mask, dtype=bool)
+    return 2 if (bool(arr[1]) or bool(arr[3])) else 1
+
+
+def gather_team_slots(
+    tree: Any,
+    team_ids: jnp.ndarray,
+    slots_per_team: int,
+    *,
+    slot_axis: int,
+) -> Any:
+    """Branchlessly gather `slots_per_team` slots for `team_ids` (0 or 1) along `slot_axis`."""
+    if slots_per_team not in (1, 2):
+        raise ValueError(f"slots_per_team must be 1 or 2, got {slots_per_team}")
+
+    def _gather(x: jnp.ndarray) -> jnp.ndarray:
+        t0 = jax.lax.slice_in_dim(x, 0, slots_per_team, axis=slot_axis)
+        t1 = jax.lax.slice_in_dim(x, 2, 2 + slots_per_team, axis=slot_axis)
+        is_t0 = (team_ids == 0).reshape(team_ids.shape + (1,) * (x.ndim - team_ids.ndim))
+        return jnp.where(is_t0, t0, t1)
+
+    return jax.tree.map(_gather, tree)
+
+
+def scatter_team_slots(
+    learner_tree: Any,
+    opp_tree: Any,
+    learner_team: jnp.ndarray,
+    slots_per_team: int,
+    *,
+    slot_axis: int,
+) -> Any:
+    """Scatter `(..., S, ...)` learner and opponent PyTrees back to `(..., 4, ...)`."""
+    if slots_per_team not in (1, 2):
+        raise ValueError(f"slots_per_team must be 1 or 2, got {slots_per_team}")
+
+    def _scatter(l_leaf: jnp.ndarray, o_leaf: jnp.ndarray) -> jnp.ndarray:
+        is_t0 = (learner_team == 0).reshape(
+            learner_team.shape + (1,) * (l_leaf.ndim - learner_team.ndim)
+        )
+        t0 = jnp.where(is_t0, l_leaf, o_leaf)
+        t1 = jnp.where(is_t0, o_leaf, l_leaf)
+        if slots_per_team == 2:
+            return jnp.concatenate([t0, t1], axis=slot_axis)
+        zeros = jnp.zeros_like(t0)
+        return jnp.concatenate([t0, zeros, t1, zeros], axis=slot_axis)
+
+    return jax.tree.map(_scatter, learner_tree, opp_tree)
+
+
+def gather_1v1_both_slots(tree: Any, *, slot_axis: int) -> Any:
+    """Slice active 1v1 slots [0, 2] along `slot_axis` without dynamic shapes."""
+    return jax.tree.map(
+        lambda x: jax.lax.slice_in_dim(x, 0, MAX_FIGHTERS, stride=2, axis=slot_axis),
+        tree,
+    )
+
+
+def scatter_1v1_both_slots(tree: Any, *, slot_axis: int) -> Any:
+    """Scatter 2-slot [team0, team1] PyTree back to 4 slots [t0, 0, t1, 0] along `slot_axis`."""
+
+    def _scatter(x: jnp.ndarray) -> jnp.ndarray:
+        t0 = jax.lax.slice_in_dim(x, 0, 1, axis=slot_axis)
+        t1 = jax.lax.slice_in_dim(x, 1, 2, axis=slot_axis)
+        zeros = jnp.zeros_like(t0)
+        return jnp.concatenate([t0, zeros, t1, zeros], axis=slot_axis)
+
+    return jax.tree.map(_scatter, tree)
+
+
 def _where_batch(cond: jnp.ndarray, new_tree: Any, old_tree: Any) -> Any:
     """Broadcast leading-axis boolean mask cond[N] over every leaf of a PyTree."""
 
@@ -201,6 +277,7 @@ def collect_rollout(
     if active_mask is None:
         active_mask = jnp.array([True, False, True, False], dtype=jnp.bool_)
 
+    slots_per_team = slots_per_team_from_active_mask(active_mask)
     num_envs = carry.prev_done.shape[0]
     actor = EntityAttentionActor(config=net_config)
     critic = PrivilegedCTDECritic(config=net_config)
@@ -215,10 +292,6 @@ def collect_rollout(
         cstate = jax.vmap(build_critic_state, in_axes=(0, None))(c.env_state, env_config)
         amask = jax.vmap(get_action_mask)(c.env_state)
 
-        prev_done_f = jnp.broadcast_to(c.prev_done[:, None], (num_envs, MAX_FIGHTERS))
-        learner_out = actor.apply(learner_params.actor, obs, c.actor_carry, prev_done_f)
-        learner_act, learner_lp, _ = sample_action(k_act, learner_out.logits, amask)
-
         values, new_critic_carry = critic.apply(
             learner_params.critic, cstate, c.critic_carry, c.prev_done
         )
@@ -226,22 +299,74 @@ def collect_rollout(
         is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
 
         if train_both_teams and opponent_policy_fn is None:
-            action = learner_act
-            new_opp_carry = learner_out.carry
+            if slots_per_team == 1:
+                obs_act = gather_1v1_both_slots(obs, slot_axis=1)
+                amask_act = gather_1v1_both_slots(amask, slot_axis=1)
+                a_carry_act = gather_1v1_both_slots(c.actor_carry, slot_axis=1)
+                prev_done_act = jnp.broadcast_to(c.prev_done[:, None], (num_envs, 2))
+                learner_out = actor.apply(
+                    learner_params.actor, obs_act, a_carry_act, prev_done_act
+                )
+                action_act, learner_lp_act, _ = sample_action(k_act, learner_out.logits, amask_act)
+                action = scatter_1v1_both_slots(action_act, slot_axis=1)
+                learner_lp = scatter_1v1_both_slots(learner_lp_act, slot_axis=1)
+                next_actor_carry = scatter_1v1_both_slots(learner_out.carry, slot_axis=1)
+            else:
+                prev_done_f = jnp.broadcast_to(c.prev_done[:, None], (num_envs, MAX_FIGHTERS))
+                learner_out = actor.apply(learner_params.actor, obs, c.actor_carry, prev_done_f)
+                action, learner_lp, _ = sample_action(k_act, learner_out.logits, amask)
+                next_actor_carry = learner_out.carry
+            new_opp_carry = next_actor_carry
         else:
+            learner_obs = gather_team_slots(obs, c.learner_team, slots_per_team, slot_axis=1)
+            learner_amask = gather_team_slots(amask, c.learner_team, slots_per_team, slot_axis=1)
+            learner_a_carry = gather_team_slots(
+                c.actor_carry, c.learner_team, slots_per_team, slot_axis=1
+            )
+            prev_done_s = jnp.broadcast_to(c.prev_done[:, None], (num_envs, slots_per_team))
+            learner_out = actor.apply(
+                learner_params.actor, learner_obs, learner_a_carry, prev_done_s
+            )
+            learner_act_s, learner_lp_s, _ = sample_action(k_act, learner_out.logits, learner_amask)
+
+            opp_team = jnp.int8(1) - c.learner_team
             if opponent_policy_fn is not None:
                 opp_keys = jax.random.split(k_opp, num_envs)
-                opp_act = jax.vmap(opponent_policy_fn)(c.env_state, amask, opp_keys)
+                opp_act_full = jax.vmap(opponent_policy_fn)(c.env_state, amask, opp_keys)
+                opp_act_s = gather_team_slots(opp_act_full, opp_team, slots_per_team, slot_axis=1)
                 new_opp_carry = c.opp_actor_carry
             else:
-                opp_out = actor.apply(opponent_params, obs, c.opp_actor_carry, prev_done_f)
-                opp_act, _, _ = sample_action(k_opp, opp_out.logits, amask)
-                new_opp_carry = opp_out.carry
+                opp_obs = gather_team_slots(obs, opp_team, slots_per_team, slot_axis=1)
+                opp_amask = gather_team_slots(amask, opp_team, slots_per_team, slot_axis=1)
+                opp_a_carry = gather_team_slots(
+                    c.opp_actor_carry, opp_team, slots_per_team, slot_axis=1
+                )
+                opp_out = actor.apply(opponent_params, opp_obs, opp_a_carry, prev_done_s)
+                opp_act_s, _, _ = sample_action(k_opp, opp_out.logits, opp_amask)
+                new_opp_carry = scatter_team_slots(
+                    jnp.zeros_like(opp_out.carry),
+                    opp_out.carry,
+                    c.learner_team,
+                    slots_per_team,
+                    slot_axis=1,
+                )
 
-            action = jax.tree.map(
-                lambda a, b: jnp.where(is_learner_slot, a, b),
-                learner_act,
-                opp_act,
+            action = scatter_team_slots(
+                learner_act_s, opp_act_s, c.learner_team, slots_per_team, slot_axis=1
+            )
+            learner_lp = scatter_team_slots(
+                learner_lp_s,
+                jnp.zeros_like(learner_lp_s),
+                c.learner_team,
+                slots_per_team,
+                slot_axis=1,
+            )
+            next_actor_carry = scatter_team_slots(
+                learner_out.carry,
+                jnp.zeros_like(learner_out.carry),
+                c.learner_team,
+                slots_per_team,
+                slot_axis=1,
             )
 
         next_state, rewards, done, _info = jax.vmap(step, in_axes=(0, 0, None))(
@@ -290,7 +415,7 @@ def collect_rollout(
 
         next_carry = RolloutCarry(
             env_state=next_env_state,
-            actor_carry=learner_out.carry,
+            actor_carry=next_actor_carry,
             opp_actor_carry=new_opp_carry,
             critic_carry=new_critic_carry,
             prev_done=done,
