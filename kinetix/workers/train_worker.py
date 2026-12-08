@@ -30,6 +30,7 @@ from kinetix.rl.ppo import (
     TrainState,
     create_device_mesh,
     create_train_state,
+    make_sharded_train_step,
     replicate_pytree,
     shard_rollout_carry,
 )
@@ -142,6 +143,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Optional behavioral cloning warm-start steps against dummy_bot_action on fresh runs.",
+    )
+    parser.add_argument(
+        "--dummy-ppo-steps",
+        type=int,
+        default=0,
+        help="Optional PPO bootstrap updates against dummy_bot_action on fresh runs before league self-play.",
+    )
+    parser.add_argument(
+        "--ent-coef",
+        type=float,
+        default=0.001,
+        help="PPO entropy bonus coefficient (default 0.001 for 4-head factored action space).",
     )
     parser.add_argument(
         "--snapshot-id",
@@ -645,6 +658,7 @@ def _run_smoke(
         rollout_len=rollout_len,
         num_minibatches=num_minibatches,
         num_epochs=num_epochs,
+        ent_coef=args.ent_coef,
     )
     league_cfg = LeagueConfig(pool_size=pool_size, mode="joint", num_blocks=active_blocks)
 
@@ -818,6 +832,7 @@ def _run_league_train(
         rollout_len=rollout_len,
         num_minibatches=num_minibatches,
         num_epochs=num_epochs,
+        ent_coef=args.ent_coef,
     )
     league_cfg = LeagueConfig(
         pool_size=pool_size,
@@ -866,6 +881,50 @@ def _run_league_train(
         mesh,
         use_team_symmetry=ppo_config.use_team_symmetry,
     )
+
+    if args.dummy_ppo_steps > 0 and int(train_state.step) == 0:
+        from kinetix.sim.env import make_element_masks_1v1
+
+        dummy_fixed_masks = (
+            make_element_masks_1v1(args.specialist_mask, args.specialist_mask)
+            if args.mode == "specialist"
+            else None
+        )
+        dummy_step_fn = make_sharded_train_step(
+            mesh=mesh,
+            net_config=net_config,
+            ppo_config=ppo_config,
+            env_config=env_config,
+            tx=tx,
+            fixed_element_masks=dummy_fixed_masks,
+            opponent_policy_fn=dummy_bot_action,
+        )
+        dummy_opp_placeholder = replicate_pytree(train_state.params.actor, mesh)
+        dummy_eps = 0.0
+        dummy_wins = 0.0
+        dummy_last: dict[str, Any] = {}
+        for _ in range(args.dummy_ppo_steps):
+            if time.monotonic() >= deadline:
+                break
+            sharded_state, sharded_carry, dummy_m = dummy_step_fn(
+                sharded_state, sharded_carry, dummy_opp_placeholder
+            )
+            jax.block_until_ready(dummy_m)
+            ep_n = float(jnp.mean(dummy_m.get("episodes_finished", jnp.float32(0.0))))
+            ep_wr = float(jnp.mean(dummy_m.get("win_rate", jnp.float32(0.0))))
+            dummy_eps += ep_n
+            dummy_wins += ep_wr * ep_n
+            dummy_last = dummy_m
+        train_state = jax.device_get(sharded_state)
+        _emit_json(
+            "dummy_ppo_bootstrap",
+            steps=args.dummy_ppo_steps,
+            episodes_completed=int(round(dummy_eps)),
+            win_rate=round(dummy_wins / max(dummy_eps, 1.0), 4),
+            value_loss=round(float(jnp.mean(dummy_last.get("value_loss", jnp.float32(0.0)))), 6),
+            entropy=round(float(jnp.mean(dummy_last.get("entropy", jnp.float32(0.0)))), 4),
+            zero_nan_ok=_tree_all_finite(train_state.params),
+        )
 
     pool = _build_league_pool(args, train_state.params.actor, registry, reg_data)
     np_rng = np.random.default_rng(args.seed)
