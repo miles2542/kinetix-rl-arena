@@ -1,0 +1,301 @@
+"""Unit and property tests for EntityAttentionActor, PrivilegedCTDECritic, masking, and checkpoints."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import pytest
+
+from kinetix.rl.checkpoint import (
+    configure_jax_fp32,
+    load_actor_weights,
+    load_checkpoint,
+    save_actor_weights,
+    save_checkpoint,
+)
+from kinetix.rl.networks import (
+    KXR_ATTN_NONE_ID,
+    KXR_ATTN_SHRINE_ID,
+    EntityAttentionActor,
+    NetworkConfig,
+    PolicyLogits,
+    PrivilegedCTDECritic,
+    evaluate_actions,
+    init_actor_carry,
+    init_critic_carry,
+    init_rl_params,
+    masked_probs,
+    sample_action,
+)
+from kinetix.sim.config import (
+    BALANCE_COMPETITIVE,
+    MAX_FIGHTERS,
+    NUM_AIM,
+    NUM_MOVE,
+    NUM_RANGE_TIERS,
+    NUM_VERBS,
+    VERB_EARTH_2,
+    VERB_FIRE_1,
+    VERB_FIRE_3,
+    VERB_IDLE,
+    VERB_PRIMARY,
+    default_config,
+)
+from kinetix.sim.env import make_element_masks_1v1, make_element_masks_2v2, reset
+from kinetix.sim.obs import build_actor_observation, build_critic_state, get_action_mask
+from kinetix.sim.types import Action, ActionMask
+
+COMPACT_CFG = NetworkConfig(d_model=32, num_heads=4, num_attn_layers=2, gru_hidden=48, ffn_mult=2)
+
+
+def test_actor_critic_shapes_1v1_and_2v2_parity() -> None:
+    configure_jax_fp32()
+    cfg = NetworkConfig()  # Default production widths: d=128, heads=4, layers=2, gru=192
+    params = init_rl_params(jax.random.PRNGKey(0), cfg)
+    actor = EntityAttentionActor(config=cfg)
+    critic = PrivilegedCTDECritic(config=cfg)
+
+    env_cfg = default_config(BALANCE_COMPETITIVE)
+    s1 = reset(jax.random.PRNGKey(1), make_element_masks_1v1(0x05, 0x0A), config=env_cfg)
+    s2 = reset(
+        jax.random.PRNGKey(2),
+        make_element_masks_2v2(0x01, 0x02, 0x04, 0x08),
+        active_mask=jnp.array([True, True, True, True]),
+        config=env_cfg,
+    )
+
+    for state in (s1, s2):
+        obs = build_actor_observation(state, env_cfg)
+        cstate = build_critic_state(state, env_cfg)
+
+        a_out = actor.apply(
+            params.actor,
+            obs,
+            init_actor_carry((MAX_FIGHTERS,), cfg),
+            jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+        )
+        assert a_out.logits.move.shape == (4, NUM_MOVE)
+        assert a_out.logits.aim.shape == (4, NUM_AIM)
+        assert a_out.logits.verb.shape == (4, NUM_VERBS)
+        assert a_out.logits.range_tier.shape == (4, NUM_RANGE_TIERS)
+        assert a_out.carry.shape == (4, 192)
+        assert a_out.top4_entity_ids.shape == (4, 4)
+        assert a_out.top4_entity_ids.dtype == jnp.uint8
+        assert a_out.top4_attention_weights.shape == (4, 4)
+        assert a_out.logits.move.dtype == jnp.float32
+
+        vals, c_carry = critic.apply(
+            params.critic,
+            cstate,
+            init_critic_carry((), cfg),
+            jnp.bool_(False),
+        )
+        assert vals.shape == (2,)
+        assert vals.dtype == jnp.float32
+        assert c_carry.shape == (192,)
+        assert jnp.all(jnp.isfinite(vals))
+
+
+def test_strict_zero_probability_on_invalid_masked_actions() -> None:
+    logits = PolicyLogits(
+        move=jnp.linspace(-2.0, 2.0, NUM_MOVE, dtype=jnp.float32)[None, :].repeat(4, axis=0),
+        aim=jnp.linspace(-1.0, 1.0, NUM_AIM, dtype=jnp.float32)[None, :].repeat(4, axis=0),
+        verb=jnp.linspace(-3.0, 3.0, NUM_VERBS, dtype=jnp.float32)[None, :].repeat(4, axis=0),
+        range_tier=jnp.array([[1.0, 2.0, 3.0, 4.0]], dtype=jnp.float32).repeat(4, axis=0),
+    )
+    move_mask = jnp.zeros((4, NUM_MOVE), dtype=jnp.bool_).at[:, jnp.array([0, 2, 5])].set(True)
+    aim_mask = jnp.zeros((4, NUM_AIM), dtype=jnp.bool_).at[:, jnp.array([10, 20, 30])].set(True)
+    verb_mask = jnp.zeros((4, NUM_VERBS), dtype=jnp.bool_).at[:, jnp.array([VERB_IDLE, VERB_PRIMARY, VERB_FIRE_3])].set(True)
+    rt_mask = jnp.zeros((4, NUM_RANGE_TIERS), dtype=jnp.bool_).at[:, jnp.array([0, 2])].set(True)
+    mask = ActionMask(move=move_mask, aim=aim_mask, verb=verb_mask, range_tier=rt_mask)
+
+    for head_logits, head_mask in (
+        (logits.move, mask.move),
+        (logits.aim, mask.aim),
+        (logits.verb, mask.verb),
+        (logits.range_tier, mask.range_tier),
+    ):
+        probs = masked_probs(head_logits, head_mask)
+        assert jnp.all(probs[~head_mask] == 0.0)
+        assert jnp.allclose(jnp.sum(probs, axis=-1), 1.0, atol=1e-6)
+
+    # Sample 64 times and confirm zero invalid actions are ever drawn
+    keys = jax.random.split(jax.random.PRNGKey(7), 64)
+    actions, lps, ents = jax.vmap(lambda k: sample_action(k, logits, mask))(keys)
+    assert jnp.all(mask.move[jnp.arange(4)[None, :], actions.move])
+    assert jnp.all(mask.aim[jnp.arange(4)[None, :], actions.aim])
+    assert jnp.all(mask.verb[jnp.arange(4)[None, :], actions.verb])
+    assert jnp.all(mask.range_tier[jnp.arange(4)[None, :], actions.range_tier])
+    assert jnp.all(jnp.isfinite(lps)) and jnp.all(jnp.isfinite(ents))
+
+
+def test_conditional_range_tier_and_degenerate_head_gating() -> None:
+    logits = PolicyLogits(
+        move=jnp.zeros((2, NUM_MOVE), dtype=jnp.float32),
+        aim=jnp.zeros((2, NUM_AIM), dtype=jnp.float32),
+        verb=jnp.zeros((2, NUM_VERBS), dtype=jnp.float32),
+        range_tier=jnp.array([[0.5, -0.3, 1.2, -0.8], [0.2, 0.9, -0.4, 0.1]], dtype=jnp.float32),
+    )
+    # Row 0: non-ground verb (VERB_FIRE_1); Row 1: ground-targeted verb (VERB_EARTH_2)
+    mask = ActionMask(
+        move=jnp.ones((2, NUM_MOVE), dtype=jnp.bool_),
+        aim=jnp.ones((2, NUM_AIM), dtype=jnp.bool_),
+        verb=jnp.ones((2, NUM_VERBS), dtype=jnp.bool_),
+        range_tier=jnp.ones((2, NUM_RANGE_TIERS), dtype=jnp.bool_),
+    )
+    act = Action(
+        move=jnp.array([1, 2], dtype=jnp.int32),
+        aim=jnp.array([5, 10], dtype=jnp.int32),
+        verb=jnp.array([VERB_FIRE_1, VERB_EARTH_2], dtype=jnp.int32),
+        range_tier=jnp.array([2, 2], dtype=jnp.int32),
+    )
+
+    def loss_fn(rt_logits: jnp.ndarray) -> tuple[jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray]]:
+        pl = logits._replace(range_tier=rt_logits)
+        lp, ent = evaluate_actions(pl, mask, act)
+        return jnp.sum(lp + ent), (lp, ent)
+
+    (_, (lp_a, ent_a)), grad_rt = jax.value_and_grad(loss_fn, has_aux=True)(logits.range_tier)
+    # Non-ground row 0 must have EXACT 0 gradient on range_tier logits
+    assert jnp.all(grad_rt[0] == 0.0)
+    # Ground-targeted row 1 must have non-zero gradient
+    assert jnp.any(grad_rt[1] != 0.0)
+
+    # Perturbing range_tier logits or sampled range_tier must not change row 0 lp/ent
+    act_alt = act._replace(range_tier=jnp.array([3, 2], dtype=jnp.int32))
+    lp_b, ent_b = evaluate_actions(
+        logits._replace(range_tier=logits.range_tier * 5.0), mask, act_alt
+    )
+    assert jnp.isclose(lp_a[0], lp_b[0], atol=0.0)
+    assert jnp.isclose(ent_a[0], ent_b[0], atol=0.0)
+
+    # Degenerate single-valid-option mask on all heads -> exact 0.0 log_prob and entropy
+    degen_mask = ActionMask(
+        move=jnp.eye(1, NUM_MOVE, dtype=jnp.bool_).repeat(2, axis=0),
+        aim=jnp.eye(1, NUM_AIM, dtype=jnp.bool_).repeat(2, axis=0),
+        verb=jnp.eye(1, NUM_VERBS, dtype=jnp.bool_).repeat(2, axis=0),
+        range_tier=jnp.eye(1, NUM_RANGE_TIERS, dtype=jnp.bool_).repeat(2, axis=0),
+    )
+    zero_act = Action(
+        move=jnp.zeros((2,), dtype=jnp.int32),
+        aim=jnp.zeros((2,), dtype=jnp.int32),
+        verb=jnp.zeros((2,), dtype=jnp.int32),
+        range_tier=jnp.zeros((2,), dtype=jnp.int32),
+    )
+    d_lp, d_ent = evaluate_actions(logits, degen_mask, zero_act)
+    assert jnp.all(d_lp == 0.0)
+    assert jnp.all(d_ent == 0.0)
+
+
+def test_gru_carry_reset_on_done() -> None:
+    params = init_rl_params(jax.random.PRNGKey(3), COMPACT_CFG)
+    actor = EntityAttentionActor(config=COMPACT_CFG)
+    critic = PrivilegedCTDECritic(config=COMPACT_CFG)
+
+    env_cfg = default_config()
+    state = reset(jax.random.PRNGKey(4), make_element_masks_1v1(0x03, 0x0C), config=env_cfg)
+    obs = build_actor_observation(state, env_cfg)
+    cstate = build_critic_state(state, env_cfg)
+
+    nonzero_a_carry = jnp.ones((MAX_FIGHTERS, COMPACT_CFG.gru_hidden), dtype=jnp.float32) * 3.7
+    zero_a_carry = init_actor_carry((MAX_FIGHTERS,), COMPACT_CFG)
+    out_reset = actor.apply(
+        params.actor, obs, nonzero_a_carry, jnp.ones((MAX_FIGHTERS,), dtype=jnp.bool_)
+    )
+    out_zero = actor.apply(
+        params.actor, obs, zero_a_carry, jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_)
+    )
+    assert jnp.allclose(out_reset.carry, out_zero.carry, atol=1e-6)
+    assert jnp.allclose(out_reset.logits.verb, out_zero.logits.verb, atol=1e-6)
+
+    nonzero_c_carry = jnp.ones((COMPACT_CFG.gru_hidden,), dtype=jnp.float32) * -2.5
+    zero_c_carry = init_critic_carry((), COMPACT_CFG)
+    v_reset, c_reset = critic.apply(params.critic, cstate, nonzero_c_carry, jnp.bool_(True))
+    v_zero, c_zero = critic.apply(params.critic, cstate, zero_c_carry, jnp.bool_(False))
+    assert jnp.allclose(v_reset, v_zero, atol=1e-6)
+    assert jnp.allclose(c_reset, c_zero, atol=1e-6)
+
+
+def test_attention_telemetry_ids_and_zero_nan_grads() -> None:
+    params = init_rl_params(jax.random.PRNGKey(11), COMPACT_CFG)
+    actor = EntityAttentionActor(config=COMPACT_CFG)
+    critic = PrivilegedCTDECritic(config=COMPACT_CFG)
+
+    env_cfg = default_config()
+    state = reset(jax.random.PRNGKey(12), make_element_masks_1v1(0x01, 0x04), config=env_cfg)
+    obs = build_actor_observation(state, env_cfg)
+    cstate = build_critic_state(state, env_cfg)
+    amask = get_action_mask(state)
+
+    a_out = actor.apply(
+        params.actor,
+        obs,
+        init_actor_carry((MAX_FIGHTERS,), COMPACT_CFG),
+        jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+    )
+    ids = np.asarray(a_out.top4_entity_ids)
+    weights = np.asarray(a_out.top4_attention_weights)
+    # Valid IDs are 0..68 or 255
+    assert np.all((ids <= KXR_ATTN_SHRINE_ID) | (ids == KXR_ATTN_NONE_ID))
+    # Inactive fighter slots 1 and 3 must never be attended
+    assert not np.any((ids == 1) | (ids == 3))
+    # Weights are sorted descending and bounded in [0, 1]
+    assert np.all((weights >= 0.0) & (weights <= 1.0))
+    assert np.all(weights[:, :-1] >= weights[:, 1:] - 1e-6)
+
+    # Zero-NaN gradient check for both Actor and Critic
+    action, _, _ = sample_action(jax.random.PRNGKey(13), a_out.logits, amask)
+
+    def combined_loss(p):
+        ao = actor.apply(
+            p.actor,
+            obs,
+            init_actor_carry((MAX_FIGHTERS,), COMPACT_CFG),
+            jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_),
+        )
+        lp, ent = evaluate_actions(ao.logits, amask, action)
+        vals, _ = critic.apply(p.critic, cstate, init_critic_carry((), COMPACT_CFG), jnp.bool_(False))
+        return -jnp.mean(lp) - 0.01 * jnp.mean(ent) + jnp.mean((vals - 0.5) ** 2)
+
+    loss_val, grads = jax.value_and_grad(combined_loss)(params)
+    assert jnp.isfinite(loss_val)
+    for leaf in jax.tree.leaves(grads):
+        assert jnp.all(jnp.isfinite(leaf))
+
+
+def test_checkpoint_roundtrip(tmp_path: Path) -> None:
+    params = init_rl_params(jax.random.PRNGKey(21), COMPACT_CFG)
+    tx = optax.adam(3e-4)
+    opt_state = tx.init(params)
+
+    ckpt_dir = tmp_path / "ckpt_step_10"
+    save_checkpoint(
+        ckpt_dir,
+        params,
+        opt_state=opt_state,
+        step=10,
+        metadata={"elo": 1525.5, "mode": "competitive"},
+    )
+
+    zero_params = jax.tree.map(jnp.zeros_like, params)
+    zero_opt = jax.tree.map(jnp.zeros_like, opt_state)
+    loaded = load_checkpoint(ckpt_dir, zero_params, target_opt_state=zero_opt)
+
+    assert loaded.step == 10
+    assert loaded.metadata == {"elo": 1525.5, "mode": "competitive"}
+    for a, b in zip(jax.tree.leaves(params), jax.tree.leaves(loaded.params), strict=True):
+        assert a.dtype == b.dtype
+        assert jnp.array_equal(a, b)
+    for a, b in zip(jax.tree.leaves(opt_state), jax.tree.leaves(loaded.opt_state), strict=True):
+        assert jnp.array_equal(a, b)
+
+    # Standalone actor snapshot round-trip
+    actor_path = tmp_path / "league_gen001.msgpack"
+    save_actor_weights(actor_path, params.actor, metadata={"gen": 1})
+    restored_actor = load_actor_weights(actor_path, jax.tree.map(jnp.zeros_like, params.actor))
+    for a, b in zip(jax.tree.leaves(params.actor), jax.tree.leaves(restored_actor), strict=True):
+        assert jnp.array_equal(a, b)
