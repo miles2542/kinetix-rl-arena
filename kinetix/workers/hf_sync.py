@@ -349,6 +349,90 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class LocalDirHubBackend:
+    """Filesystem-backed HubBackend for offline workers (e.g. Kaggle without HF secrets)."""
+
+    def __init__(self, root_dir: Path) -> None:
+        self.root_dir = Path(root_dir)
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._commit_counter = 0
+
+    def _sha(self) -> str:
+        return f"local-{self._commit_counter:08d}"
+
+    def get_tip_sha(self, repo_id: str, repo_type: str = "model") -> str:
+        return self._sha()
+
+    def read_file_bytes(
+        self,
+        repo_id: str,
+        path_in_repo: str,
+        *,
+        revision: str | None = None,
+        repo_type: str = "model",
+    ) -> bytes | None:
+        p = self.root_dir / path_in_repo.strip("/")
+        return p.read_bytes() if p.is_file() else None
+
+    def commit_files(
+        self,
+        repo_id: str,
+        operations: list[FileCommitOp],
+        *,
+        commit_message: str,
+        parent_commit: str,
+        repo_type: str = "model",
+    ) -> str:
+        for op in operations:
+            dst = self.root_dir / op.path_in_repo.strip("/")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(op.content)
+        self._commit_counter += 1
+        return self._sha()
+
+    def upload_folder(
+        self,
+        repo_id: str,
+        folder_path: Path,
+        path_in_repo: str,
+        *,
+        commit_message: str,
+        repo_type: str = "model",
+    ) -> str:
+        import shutil
+
+        src_root = Path(folder_path)
+        dst_root = self.root_dir / path_in_repo.strip("/")
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for src in src_root.rglob("*"):
+            if src.is_file():
+                rel = src.relative_to(src_root)
+                dst = dst_root / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst)
+        self._commit_counter += 1
+        return self._sha()
+
+    def download_file(
+        self,
+        repo_id: str,
+        path_in_repo: str,
+        local_dir: Path,
+        *,
+        revision: str | None = None,
+        repo_type: str = "model",
+    ) -> Path:
+        import shutil
+
+        src = self.root_dir / path_in_repo.strip("/")
+        if not src.is_file():
+            raise FileNotFoundError(f"Local registry missing {path_in_repo}")
+        dst = Path(local_dir) / Path(path_in_repo).name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+        return dst
+
+
 class LeagueRegistryClient:
     """Optimistic CAS client for shared league_registry.json and artifact bundles."""
 
@@ -364,7 +448,12 @@ class LeagueRegistryClient:
     ) -> None:
         self.repo_id = repo_id
         self.repo_type = repo_type
-        self.backend: HubBackend = backend if backend is not None else HfHubBackend(token=token)
+        if backend is not None:
+            self.backend: HubBackend = backend
+        elif repo_id.startswith("local://"):
+            self.backend = LocalDirHubBackend(Path(repo_id[len("local://") :]))
+        else:
+            self.backend = HfHubBackend(token=token)
 
     @staticmethod
     def default_registry() -> dict[str, Any]:
