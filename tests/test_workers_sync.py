@@ -30,6 +30,50 @@ from scripts import colab_run  # noqa: E402
 REPO_ID = "miles2542/kinetix-rl-arena-artifacts"
 
 
+def test_exploiter_target_pins_exact_snapshot(tmp_path, monkeypatch):
+    import jax.numpy as jnp
+    import numpy as np
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "exploiter", "--exploiter-target", "older", "--pool-size", "2", "--work-dir", str(tmp_path)])
+    reg = {"snapshots": {"older": {"mode": "specialist", "remote_prefix": "old", "created_at": "1"},
+                         "newer": {"mode": "joint", "remote_prefix": "new", "created_at": "2"}}}
+    monkeypatch.setattr(worker, "_download_actor_from_registry", lambda _, prefix, __: Path(prefix))
+    monkeypatch.setattr(worker, "load_actor_weights", lambda path, _: {"w": jnp.array([1. if str(path) == "old" else 2.])})
+    pool = worker._build_league_pool(args, {"w": jnp.array([0.])}, object(), reg)
+    assert pool.snapshot_ids == ("older", "newer")
+    assert bool(pool.anchor_mask[0]) is True
+    np.testing.assert_array_equal(pool.actor_params["w"][0], [1.])
+    args.exploiter_target = "missing"
+    with pytest.raises(ValueError, match="not found in registry"):
+        worker._build_league_pool(args, {}, object(), reg)
+    with pytest.raises(ValueError, match="not found in registry"):
+        worker._build_league_pool(args, {}, None, None)
+
+
+def test_eval_registry_opponents_exclude_self_and_cap_at_eight(tmp_path, monkeypatch):
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "eval", "--snapshot-id", "self", "--work-dir", str(tmp_path)])
+    registry = LeagueRegistryClient(f"local://{tmp_path / 'hub'}", namespace="test")
+    registry.register_snapshot("self", {"mode": "joint", "remote_prefix": "self"})
+    modes = ["specialist", "anchor", "joint", "exploiter", "other", "other", "joint", "joint", "joint", "joint"]
+    for i, mode in enumerate(modes):
+        registry.register_snapshot(f"opponent_{i}", {"mode": mode, "remote_prefix": f"opponent_{i}",
+                                                   "step": i, "specialist_mask": 1,
+                                                   "is_anchor": i == 4, "is_exploiter": i == 5})
+    monkeypatch.setattr(worker, "init_rl_params", lambda *_: SimpleNamespace(actor={}))
+    monkeypatch.setattr(worker, "_download_actor_from_registry", lambda _, prefix, __: Path(prefix))
+    monkeypatch.setattr(worker, "load_actor_weights", lambda path, _: str(path))
+    anchors, masks = worker._load_specialist_anchors_from_registry(args, None, registry)
+    assert len(anchors) == 8 and "self" not in anchors
+    assert anchors.keys() == {f"opponent_{i}" for i in range(2, 10)}
+    assert masks == {}
+    args.mode = "joint"
+    anchors, _ = worker._load_specialist_anchors_from_registry(args, None, registry)
+    assert anchors == {}
+
+
 def test_registry_namespace_and_local_delete(tmp_path):
     from kinetix.workers.hf_sync import LocalDirHubBackend
     from kinetix.workers.train_worker import _hub_path

@@ -78,6 +78,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--sparring-bot", choices=("dummy", "sparring"), default="sparring")
     parser.add_argument("--loadout-subset", choices=("all", "single", "single_dual"), default="all")
     parser.add_argument("--eval-greedy", action="store_true")
+    parser.add_argument("--exploiter-target", type=str, default=None)
     parser.add_argument("--inverse-winrate-alpha", type=float, default=0.3)
     parser.add_argument(
         "--mode",
@@ -602,6 +603,9 @@ def _build_league_pool(
     )
 
     pool_size = args.pool_size
+    target = args.exploiter_target if args.mode == "exploiter" else None
+    if target is not None and (registry is None or reg_data is None or target not in reg_data.get("snapshots", {})):
+        raise ValueError(f"Exploiter target snapshot not found in registry: {target}")
     if registry is None or reg_data is None:
         return init_league_pool(initial_actor_params, pool_size=pool_size)
 
@@ -625,6 +629,8 @@ def _build_league_pool(
             for sid, meta in snap_items
             if meta.get("mode") == "joint" or sid in active_anchors
         ]
+        if target is not None:
+            main_items = [(target, reg_data["snapshots"][target])]
         for sid, meta in reversed(main_items):
             remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
             if not remote_prefix:
@@ -634,9 +640,11 @@ def _build_league_pool(
                 loaded_params.append(load_actor_weights(actor_path, initial_actor_params))
                 loaded_ids.append(sid)
                 loaded_roles.append(SLOT_ROLE_PFSP)
-                loaded_anchors.append(sid in active_anchors or bool(meta.get("is_anchor", False)))
+                loaded_anchors.append(True)
                 break
         if not loaded_params:
+            if target is not None:
+                raise ValueError(f"Could not load exploiter target snapshot: {target}")
             return init_league_pool(initial_actor_params, pool_size=pool_size)
 
     # Load frozen anchors first so initial specialist/joint anchors are preserved in the pool
@@ -1476,7 +1484,7 @@ def _load_specialist_anchors_from_registry(
     net_config: NetworkConfig,
     registry: LeagueRegistryClient | None,
 ) -> tuple[dict[str, Any], dict[str, int]]:
-    """Load registered specialist anchor actors and their trained loadout masks."""
+    """Load registered opponent actors and their trained loadout masks."""
     if registry is None:
         return {}, {}
     reg, _ = registry.load_registry()
@@ -1485,18 +1493,28 @@ def _load_specialist_anchors_from_registry(
     cache_dir = args.work_dir / "eval_cache" / "anchors"
     anchors: dict[str, Any] = {}
     anchor_masks: dict[str, int] = {}
-    for sid, meta in _sorted_snapshot_items(reg):
-        if meta.get("mode") != "specialist":
-            continue
-        if not (bool(meta.get("is_anchor", False)) or sid in active_anchors):
-            continue
+    items = reversed(_sorted_snapshot_items(reg)) if args.mode == "eval" else _sorted_snapshot_items(reg)
+    for sid, meta in items:
+        if args.mode == "eval":
+            if sid == getattr(args, "_eval_snapshot_id", args.snapshot_id):
+                continue
+            if not (bool(meta.get("is_anchor", False)) or bool(meta.get("is_exploiter", False))
+                    or meta.get("mode") in ("specialist", "anchor", "joint", "exploiter")):
+                continue
+            if len(anchors) >= 8:
+                break
+        else:
+            if meta.get("mode") != "specialist":
+                continue
+            if not (bool(meta.get("is_anchor", False)) or sid in active_anchors):
+                continue
         remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
         if not remote_prefix:
             continue
         actor_path = _download_actor_from_registry(registry, remote_prefix, cache_dir / sid)
         if actor_path is not None:
             anchors[sid] = load_actor_weights(actor_path, template_actor)
-            if meta.get("specialist_mask") is not None:
+            if meta.get("mode") == "specialist" and meta.get("specialist_mask") is not None:
                 anchor_masks[sid] = int(meta["specialist_mask"])
     return anchors, anchor_masks
 
@@ -1682,14 +1700,17 @@ def _load_eval_params(
                 continue
             sid_dir = eval_cache / sid
             if _download_checkpoint_from_registry(registry, remote_prefix, sid_dir):
+                args._eval_snapshot_id = sid
                 return load_checkpoint(sid_dir, template).params
             ckpt_dir = sid_dir / "checkpoint"
             if _download_checkpoint_from_registry(registry, f"{remote_prefix}/checkpoint", ckpt_dir):
+                args._eval_snapshot_id = sid
                 return load_checkpoint(ckpt_dir, template).params
             ts_path = _download_train_state_from_registry(registry, remote_prefix, sid_dir)
             if ts_path is not None:
                 ts_params = _try_load_train_state_params(ts_path, template)
                 if ts_params is not None:
+                    args._eval_snapshot_id = sid
                     return ts_params
             actor_path = _download_actor_from_registry(registry, remote_prefix, sid_dir)
             if actor_path is not None:
@@ -1699,6 +1720,7 @@ def _load_eval_params(
                     snapshot_id=sid,
                 )
                 actor = load_actor_weights(actor_path, template.actor)
+                args._eval_snapshot_id = sid
                 return RLParams(actor=actor, critic=template.critic)
 
         eval_mode = getattr(args, "eval_mode", "joint")

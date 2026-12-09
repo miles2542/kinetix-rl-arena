@@ -59,7 +59,7 @@ from kinetix.sim.env import MOVE_VECS, make_element_masks_1v1, reset, step
 from kinetix.sim.abilities import VERB_IS_AIMED, VERB_IS_GROUND_TARGETED
 from kinetix.sim.arena import ground_height_at
 from kinetix.sim.obs import build_actor_observation, compute_reference_bearing, get_action_mask
-from kinetix.sim.physics import safe_norm
+from kinetix.sim.physics import compute_los_components, safe_norm
 from kinetix.sim.types import Action, ActionMask, EnvState, TickEvents
 
 _FEINT_SUCCESS_WINDOW_TICKS: int = 10
@@ -233,6 +233,8 @@ class BehavioralMetrics:
     air_z_max: float = 0.0
     sharp_flip_rate_10hz: float = 0.0
     pillar_block_rate: float = 0.0
+    steam_block_rate: float = 0.0
+    storm_finish_rate: float = 0.0
     enemy_hit_reaction_count: int = 0
     self_combo_reaction_count: int = 0
 
@@ -245,6 +247,8 @@ class BehavioralMetrics:
             "air_z_max": float(self.air_z_max),
             "sharp_flip_rate_10hz": float(self.sharp_flip_rate_10hz),
             "pillar_block_rate": float(self.pillar_block_rate),
+            "steam_block_rate": float(self.steam_block_rate),
+            "storm_finish_rate": float(self.storm_finish_rate),
             "enemy_hit_reaction_count": int(self.enemy_hit_reaction_count),
             "self_combo_reaction_count": int(self.self_combo_reaction_count),
             "ability_entropy_nats": float(self.ability_entropy_nats),
@@ -314,6 +318,9 @@ def compute_behavioral_metrics_from_traces(
     ref_ang: np.ndarray | None = None,
     airborne: np.ndarray | None = None,
     nearest_enemy_los: np.ndarray | None = None,
+    nearest_enemy_pillar_blocked: np.ndarray | None = None,
+    nearest_enemy_steam_blocked: np.ndarray | None = None,
+    storm_active: np.ndarray | None = None,
     pos_z: np.ndarray | None = None,
     action_repeat: int = 2,
 ) -> BehavioralMetrics:
@@ -355,7 +362,8 @@ def compute_behavioral_metrics_from_traces(
     ev_rx_id = np.asarray(event_reaction_id, dtype=np.int32) if event_reaction_id is not None else None
 
     # 1. Per-verb conditional usage, dead-slot rate, and ability entropy (verbs 1..15)
-    slot_active = valid_tick_b[:, :, None] & active_alive_b  # (M, T, 4)
+    all_slot_active = valid_tick_b[:, :, None] & active_alive_b  # (M, T, 4)
+    slot_active = all_slot_active
     if fighter_mask is not None:
         fm_b = np.asarray(fighter_mask, dtype=bool)
         if fm_b.ndim == 2:
@@ -396,13 +404,18 @@ def compute_behavioral_metrics_from_traces(
     else:
         entropy_norm = 0.0
 
+    scoped_events = ev_valid & (ev_src >= 0) & (ev_src < MAX_FIGHTERS)
+    src_slot = np.clip(ev_src, 0, MAX_FIGHTERS - 1)
+    if fighter_mask is not None:
+        scoped_events &= np.take_along_axis(np.broadcast_to(fm_b, slot_active.shape), src_slot, axis=2)
+
     # 2. Feint-bait & 10-tick feint-success window
-    feint_mask = ev_valid & (ev_type == EVENT_FEINT_CANCEL)
+    feint_mask = scoped_events & (ev_type == EVENT_FEINT_CANCEL)
     feint_bait_count = int(np.sum(feint_mask))
     feint_bait_rate = float(feint_bait_count / max(m_count, 1))
 
     # Precompute per-(m, t, team) boolean: did `team` react defensively (dash/guard verb or event)?
-    opp_verb_react = slot_active & (
+    opp_verb_react = all_slot_active & (
         (actions_verb_i == VERB_DASH) | (actions_verb_i == VERB_GUARD_OR_CANCEL)
     )
     ev_react_mask = ev_valid & ((ev_type == EVENT_DASH) | (ev_type == EVENT_GUARD_BLOCK))
@@ -503,10 +516,6 @@ def compute_behavioral_metrics_from_traces(
     ko_rate = float(np.mean(is_ko)) if m_count > 0 else 0.0
     timeout_rate = float(np.mean(is_timeout)) if m_count > 0 else 0.0
 
-    scoped_events = ev_valid & (ev_src >= 0) & (ev_src < MAX_FIGHTERS)
-    src_slot = np.clip(ev_src, 0, MAX_FIGHTERS - 1)
-    if fighter_mask is not None:
-        scoped_events &= np.take_along_axis(np.broadcast_to(fm_b, slot_active.shape), src_slot, axis=2)
     abilities = np.asarray(event_ability_id) if event_ability_id is not None else np.zeros_like(ev_type)
     offensive = (abilities != 0) & (abilities != VERB_DASH) & (abilities != VERB_GUARD_OR_CANCEL)
     releases = scoped_events & (ev_type == EVENT_CAST_RELEASE) & offensive
@@ -539,8 +548,18 @@ def compute_behavioral_metrics_from_traces(
     air_z_max = float(np.max(np.asarray(pos_z)[slot_active])) if pos_z is not None and np.any(slot_active) else 0.0
     airborne_pct = float(np.sum(np.asarray(airborne) & slot_active) / max(int(slot_active.sum()), 1)) if airborne is not None else 0.0
     blocked_count = 0
-    if nearest_enemy_los is not None:
+    if nearest_enemy_pillar_blocked is not None:
+        blocked_count = int(np.sum(aimed_releases & np.take_along_axis(np.asarray(nearest_enemy_pillar_blocked), src_slot, axis=2)))
+    elif nearest_enemy_los is not None:
         blocked_count = int(np.sum(aimed_releases & ~np.take_along_axis(np.asarray(nearest_enemy_los), src_slot, axis=2)))
+    steam_blocked_count = 0
+    if nearest_enemy_steam_blocked is not None:
+        steam_blocked_count = int(np.sum(aimed_releases & np.take_along_axis(np.asarray(nearest_enemy_steam_blocked), src_slot, axis=2)))
+    storm_finish_rate = 0.0
+    if storm_active is not None and m_count > 0 and t_count > 0:
+        last_valid = np.max(np.where(valid_tick_b, np.arange(t_count), -1), axis=1)
+        terminal_storm = np.asarray(storm_active, dtype=bool)[np.arange(m_count), np.maximum(last_valid, 0)]
+        storm_finish_rate = float(np.mean(terminal_storm & (last_valid >= 0)))
     scoped_self_combos = sum(
         _is_self_combo_reaction(
             int(ev_src[m, t, e]), int(ev_dst[m, t, e]), element_mask_b[m], team_id_i[m, t],
@@ -557,6 +576,8 @@ def compute_behavioral_metrics_from_traces(
         air_z_max=air_z_max,
         airborne_pct=airborne_pct,
         pillar_block_rate=float(blocked_count / max(int(aimed_releases.sum()), 1)),
+        steam_block_rate=float(steam_blocked_count / max(int(aimed_releases.sum()), 1)),
+        storm_finish_rate=storm_finish_rate,
         enemy_hit_reaction_count=int(np.sum(scoped_events & (ev_type == EVENT_REACTION) & (ev_dst >= 0))),
         self_combo_reaction_count=int(scoped_self_combos),
         ability_entropy_nats=entropy_nats,
@@ -611,7 +632,11 @@ def _build_tick_trace(
     enemy = (f.team[..., :, None] != f.team[..., None, :]) & (f.active & f.alive)[..., None, :]
     d2 = jnp.sum((f.pos[..., None, :, :2] - f.pos[..., :, None, :2]) ** 2, axis=-1)
     nearest = jnp.argmin(jnp.where(enemy, d2, jnp.inf), axis=-1)
-    nearest_los = jnp.take_along_axis(f.los_mask, nearest[..., None], axis=-1)[..., 0] & jnp.any(enemy, axis=-1)
+    has_enemy = jnp.any(enemy, axis=-1)
+    nearest_los = jnp.take_along_axis(f.los_mask, nearest[..., None], axis=-1)[..., 0] & has_enemy
+    _, pillar_blocked, steam_blocked = jax.vmap(compute_los_components)(f, st.pillars, st.zones)
+    nearest_pillar_blocked = jnp.take_along_axis(pillar_blocked, nearest[..., None], axis=-1)[..., 0] & has_enemy
+    nearest_steam_blocked = jnp.take_along_axis(steam_blocked, nearest[..., None], axis=-1)[..., 0] & has_enemy
     ground = jax.vmap(ground_height_at, in_axes=(0, None))(f.pos[..., :2], env_config.plinth_height)
     return {
         "valid_tick": valid_tick,
@@ -623,6 +648,9 @@ def _build_tick_trace(
         "airborne": f.pos[..., 2] > ground + 0.15,
         "pos_z": f.pos[..., 2],
         "nearest_enemy_los": nearest_los,
+        "nearest_enemy_pillar_blocked": nearest_pillar_blocked,
+        "nearest_enemy_steam_blocked": nearest_steam_blocked,
+        "storm_active": next_st.objectives.storm_active,
         "active_alive": st.fighters.active & st.fighters.alive,
         "verb_mask": amask.verb,
         "actions_verb": action.verb,

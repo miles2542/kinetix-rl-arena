@@ -387,6 +387,96 @@ def _make_empty_traces(num_matches: int, num_ticks: int) -> dict[str, np.ndarray
     }
 
 
+@pytest.mark.parametrize("kind,expected_pillar,expected_steam", [(3, False, True), (2, False, False), (None, True, False)])
+def test_los_components_and_block_rates(kind, expected_pillar, expected_steam):
+    import jax.numpy as jnp
+    from kinetix.sim.env import make_element_masks_1v1, reset
+    from kinetix.sim.physics import compute_los_components, compute_los_matrix
+
+    state = reset(jax.random.PRNGKey(1), make_element_masks_1v1(1, 1))
+    fighters = state.fighters._replace(pos=state.fighters.pos.at[0].set(jnp.array([5., 5.5, 0.])).at[2].set(jnp.array([10., 5.5, 0.])))
+    pillars, zones = state.pillars, state.zones
+    if kind is not None:
+        pillars = pillars._replace(active=jnp.zeros_like(pillars.active))
+        zones = zones._replace(active=zones.active.at[0].set(True), kind=zones.kind.at[0].set(kind),
+                              pos=zones.pos.at[0].set(jnp.array([7.5, 5.5, 0.])),
+                              radius=zones.radius.at[0].set(1.), height=zones.height.at[0].set(2.4))
+    los, pillar, steam = jax.jit(compute_los_components)(fighters, pillars, zones)
+    np.testing.assert_array_equal(los, compute_los_matrix(fighters, pillars, zones))
+    assert not bool(los[0, 2])
+    assert bool(pillar[0, 2]) == expected_pillar
+    assert bool(steam[0, 2]) == expected_steam
+    assert not np.asarray(pillar)[1].any() and not np.asarray(steam)[1].any()
+    tr = _make_empty_traces(1, 2)
+    tr["event_valid"][0, 0, 0] = True
+    tr["event_type"][0, 0, 0] = EVENT_CAST_RELEASE
+    tr["event_src"][0, 0, 0] = 0
+    tr["event_ability_id"] = np.full_like(tr["event_type"], VERB_PRIMARY)
+    tr["nearest_enemy_los"] = np.zeros((1, 2, 4), dtype=bool)
+    tr["nearest_enemy_pillar_blocked"] = np.full((1, 2, 4), bool(pillar[0, 2]))
+    tr["nearest_enemy_steam_blocked"] = np.full((1, 2, 4), bool(steam[0, 2]))
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.pillar_block_rate == float(expected_pillar)
+    assert metrics.steam_block_rate == float(expected_steam)
+    assert metrics.to_dict()["steam_block_rate"] == float(expected_steam)
+
+
+@pytest.mark.parametrize("reaction", [VERB_DASH, VERB_GUARD_OR_CANCEL])
+def test_scoped_feints_count_opponent_verb_reactions(reaction):
+    tr = _make_empty_traces(1, 4)
+    tr["fighter_mask"] = np.array([[True, False, False, False]])
+    for tick, src in ((0, 2), (1, 0)):
+        tr["event_valid"][0, tick, 0] = True
+        tr["event_type"][0, tick, 0] = EVENT_FEINT_CANCEL
+        tr["event_src"][0, tick, 0] = src
+    tr["actions_verb"][0, 2, 2] = reaction
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.feint_bait_count == metrics.feint_success_count == 1
+    tr["active_alive"][0, 2, 2] = False
+    assert compute_behavioral_metrics_from_traces(**tr).feint_success_count == 0
+
+
+def test_storm_finish_uses_last_valid_tick():
+    tr = _make_empty_traces(3, 4)
+    tr["valid_tick"][0, 2:] = False
+    tr["storm_active"] = np.array([[False, True, False, False], [False, False, True, False], [False, False, False, True]])
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.storm_finish_rate == pytest.approx(2 / 3)
+    assert metrics.to_dict()["storm_finish_rate"] == pytest.approx(2 / 3)
+    tr["valid_tick"][:] = False
+    assert compute_behavioral_metrics_from_traces(**tr).storm_finish_rate == 0.0
+    del tr["storm_active"]
+    assert compute_behavioral_metrics_from_traces(**tr).storm_finish_rate == 0.0
+
+
+def test_tick_trace_storm_stacks_as_match_tick_bool():
+    import jax.numpy as jnp
+    from types import SimpleNamespace
+    from kinetix.rl.eval import _build_tick_trace, _merge_behavioral_traces
+    from kinetix.sim.config import default_config, SHRINE_POS
+    from kinetix.sim.env import make_element_masks_1v1, reset
+    from kinetix.sim.obs import get_action_mask
+    from kinetix.sim.types import empty_tick_events
+
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(1), make_element_masks_1v1(1, 1), config=cfg)
+    mask = get_action_mask(state)
+    action = dummy_bot_action(state, mask, jax.random.PRNGKey(2))
+    batch = lambda tree: jax.tree.map(lambda x: jnp.stack([x, x]), tree)
+    st = batch(state)
+    nxt = st._replace(objectives=st.objectives._replace(storm_active=jnp.array([True, False])))
+    trace = _build_tick_trace(st, nxt, batch(mask), batch(action), SimpleNamespace(events=batch(empty_tick_events())),
+                              jnp.ones(2, dtype=bool), jnp.array(SHRINE_POS), cfg)
+    converted = {k: np.stack([np.asarray(v), np.asarray(v)], axis=1) for k, v in trace.items()}
+    merged = _merge_behavioral_traces([converted, converted])
+    assert merged["storm_active"].shape == (4, 2)
+    assert merged["storm_active"].dtype == np.bool_
+    np.testing.assert_array_equal(merged["storm_active"][:, -1], [True, False, True, False])
+    for key in ("nearest_enemy_pillar_blocked", "nearest_enemy_steam_blocked"):
+        assert merged[key].shape == (4, 2, 4)
+        assert merged[key].dtype == np.bool_
+
+
 def test_behavioral_metrics_synthetic_traces():
     # 3 matches, 100 ticks each
     m_count, t_count = 3, 100

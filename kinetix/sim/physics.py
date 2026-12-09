@@ -96,18 +96,18 @@ def swept_segment_cylinder_3d(
     return hit, jnp.where(hit, t_hit, 1.0)
 
 
-def compute_los_matrix(
+def compute_los_components(
     fighters: FighterState,
     pillars: PillarState,
     zones: ZoneState,
-) -> jnp.ndarray:
+) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Vectorized 3D LoS raycast for all (4, 4) fighter pairs.
 
     Checks:
       1. Static monoliths & dynamic Earthen Pillars (slots 0..15): 2D ray-circle + ray Z at hit <= pillar_top.
          Note: Standing on +1.2m plinth gives z_eye = 2.5m, clearing 1.0m Earthen Pillars!
       2. Dense LoS-blocking zones: STEAM (kind=3, h=2.4m) and MIST (kind=2, h=2.4m).
-    Returns bool[4, 4] where [i, j] is True iff fighter i has unobstructed LoS to fighter j.
+    Returns bool[4, 4] masks for clear LoS, pillar blocking, and steam blocking.
     """
     # Use chest/sightline height (z + 0.85m) for pillar occlusion so 1.0m Earthen Pillars
     # block flat-ground LoS (0.85 <= 1.0) while +1.2m plinths see clearly over them (1.45 > 1.0).
@@ -143,6 +143,7 @@ def compute_los_matrix(
     zone_top = zones.pos[None, None, :, 2] + zones.height[None, None, :]
     blocked_by_zone = is_los_zone[None, None, :] & zhit_2d & (zray_z <= zone_top)
     any_zone_block = jnp.any(blocked_by_zone, axis=-1)  # (4, 4)
+    any_steam_block = jnp.any(blocked_by_zone & (zones.kind == ZONE_STEAM)[None, None, :], axis=-1)
 
     # Self-LoS is always True for active alive fighters; inactive/dead targets are False
     same_fighter = jnp.eye(4, dtype=jnp.bool_)
@@ -150,6 +151,16 @@ def compute_los_matrix(
         fighters.active & fighters.alive
     )[None, :]
     has_los = both_valid & (same_fighter | (~any_pillar_block & ~any_zone_block))
+    return has_los, both_valid & any_pillar_block, both_valid & any_steam_block
+
+
+def compute_los_matrix(
+    fighters: FighterState,
+    pillars: PillarState,
+    zones: ZoneState,
+) -> jnp.ndarray:
+    """Return unobstructed LoS for all fighter pairs."""
+    has_los, _, _ = compute_los_components(fighters, pillars, zones)
     return has_los
 
 
