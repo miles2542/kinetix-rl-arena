@@ -30,6 +30,40 @@ from scripts import colab_run  # noqa: E402
 REPO_ID = "miles2542/kinetix-rl-arena-artifacts"
 
 
+def test_curriculum_cli_and_strict_anchor_gate():
+    from kinetix.workers.train_worker import _qualifies_as_anchor, _selected_sparring_bot
+    from kinetix.rl.rollout import dummy_bot_action, sparring_bot_action
+
+    defaults = parse_args([])
+    assert defaults.curriculum_stage == "stage2"
+    assert defaults.sparring_bot == "sparring"
+    assert defaults.loadout_subset == "all"
+    assert defaults.inverse_winrate_alpha == 0.3
+    assert not defaults.eval_greedy
+    assert _selected_sparring_bot(defaults) is sparring_bot_action
+    args = parse_args(["--curriculum-stage", "stage0", "--sparring-bot", "dummy", "--loadout-subset", "single_dual", "--eval-greedy", "--inverse-winrate-alpha", "0.7"])
+    assert args.curriculum_stage == "stage0"
+    assert args.loadout_subset == "single_dual"
+    assert args.eval_greedy
+    assert args.inverse_winrate_alpha == 0.7
+    assert _selected_sparring_bot(args) is dummy_bot_action
+    assert not _qualifies_as_anchor(None)
+    assert not _qualifies_as_anchor({"overall_win_rate": 1.0})
+    assert not _qualifies_as_anchor({"vs_sparring_bot": 0.74999})
+    assert _qualifies_as_anchor({"vs_sparring_bot": 0.75})
+
+
+@pytest.mark.parametrize("subset,count", [("all", 15), ("single", 4), ("single_dual", 10)])
+def test_loadout_subset_sampling(subset, count):
+    import numpy as np
+    from kinetix.rl.league import LeagueConfig, compute_loadout_sampling_probs, compute_opponent_loadout_probs
+
+    probs = np.asarray(compute_loadout_sampling_probs(loadout_subset=subset))
+    assert np.count_nonzero(probs) == count
+    assert probs.sum() == pytest.approx(1.0)
+    np.testing.assert_allclose(probs, compute_opponent_loadout_probs(LeagueConfig(loadout_subset=subset)))
+
+
 class TestLeagueRegistryCAS:
     def test_single_update_snapshot_and_eval_report(self) -> None:
         backend = InMemoryHubBackend()
@@ -465,6 +499,7 @@ class TestTrainWorkerEndToEnd:
                 "1",
                 "--eval-max-ticks",
                 "10",
+                "--eval-greedy",
                 "--work-dir",
                 str(work_dir),
             ]
@@ -478,6 +513,9 @@ class TestTrainWorkerEndToEnd:
         eval_report = json.loads((work_dir / "eval_report.json").read_text(encoding="utf-8"))
         assert "anchor_eval" in eval_report
         assert "dummy_bot" in eval_report["anchor_eval"]["per_anchor_win_rate"]
+        assert "sparring_bot" in eval_report["anchor_eval"]["per_anchor_win_rate"]
+        assert "greedy" in eval_report
+        assert "hit_rate" in eval_report["greedy"]["behavioral"]
         kxr_files = list((work_dir / "curated_replays").glob("*.kxr"))
         assert len(kxr_files) == 5
 

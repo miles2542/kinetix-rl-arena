@@ -29,10 +29,19 @@ from kinetix.sim.config import (
     VERB_FIRE_1,
     VERB_IDLE,
     VERB_PRIMARY,
+    VERB_DASH,
+    VERB_GUARD_OR_CANCEL,
+    VERB_WATER_1,
+    VERB_EARTH_1,
+    VERB_AIR_1,
+    VERB_FIRE_2,
+    VERB_AIR_3,
+    POLAR_AIM_CENTER_BIN,
     EnvConfig,
     default_config,
 )
 from kinetix.sim.env import reset, step
+from kinetix.sim.arena import OCT_NORMALS
 from kinetix.sim.obs import compute_reference_bearing, build_actor_observation, build_critic_state, get_action_mask
 from kinetix.sim.types import Action, ActionMask, ActorObservation, CriticState, EnvState
 
@@ -81,9 +90,13 @@ class RolloutBatch(NamedTuple):
     last_values: jnp.ndarray  # float32[N, 2]
 
 
-def sample_element_masks(rng_key: jnp.ndarray, num_envs: int) -> jnp.ndarray:
+def sample_element_masks(rng_key: jnp.ndarray, num_envs: int, loadout_probs: jnp.ndarray | None = None) -> jnp.ndarray:
     """Sample uniform non-empty 4-element bitmasks (1..15) of shape bool[num_envs, 4, 4]."""
-    ints = jax.random.randint(rng_key, (num_envs, MAX_FIGHTERS), 1, 16, dtype=jnp.int32)
+    if loadout_probs is None:
+        ints = jax.random.randint(rng_key, (num_envs, MAX_FIGHTERS), 1, 16, dtype=jnp.int32)
+    else:
+        logits = jnp.where(loadout_probs > 0, jnp.log(jnp.maximum(loadout_probs, jnp.float32(1e-8))), -jnp.inf)
+        ints = jax.random.categorical(rng_key, logits, shape=(num_envs, MAX_FIGHTERS)) + 1
     bits = jnp.arange(4, dtype=jnp.int32)[None, None, :]
     return ((ints[..., None] >> bits) & 1).astype(jnp.bool_)
 
@@ -125,6 +138,59 @@ def dummy_bot_action(state: EnvState, mask: ActionMask, rng_key: jnp.ndarray) ->
     return Action(move=move, aim=aim_sector, verb=verb, range_tier=range_tier)
 
 
+def sparring_bot_action(state: EnvState, mask: ActionMask, rng_key: jax.Array) -> Action:
+    """Pressure visible enemies, lead shots, and evade approaching projectiles."""
+    f = state.fighters
+    rows = jnp.arange(MAX_FIGHTERS)
+    ref_ang, has_target, _ = compute_reference_bearing(f)
+    enemy = (f.team[:, None] != f.team[None, :]) & (f.active & f.alive)[None, :]
+    eff_pos = jnp.where(f.los_mask[..., None], f.pos[None, :, :], f.last_seen_pos)
+    delta = eff_pos[..., :2] - f.pos[:, None, :2]
+    d2 = jnp.sum(delta * delta, axis=-1)
+    target = jnp.argmin(jnp.where(enemy, d2, jnp.inf), axis=-1)
+    dist = jnp.sqrt(d2[rows, target] + 1e-8)
+    target_vel = jnp.where(f.los_mask[rows, target, None], f.vel[target, :2], 0.0)
+    lead = eff_pos[rows, target, :2] + target_vel * jnp.clip(dist / 20.0, 0.0, 0.5)[:, None]
+    to_lead = lead - f.pos[:, :2]
+    lead_ang = jnp.arctan2(to_lead[:, 1], to_lead[:, 0])
+    aim = angle_to_polar_aim_bin(lead_ang, ref_ang)
+    ang = jnp.arctan2(delta[rows, target, 1], delta[rows, target, 0])
+    sector = jnp.round(ang / (math.pi / 4.0)).astype(jnp.int32)
+    strafe = jnp.where((state.tick // 25) % 2 == 0, 2, -2)
+    move = jnp.mod(sector + jnp.where(dist > 7.5, 0, jnp.where(dist < 3.5, 4, strafe)), 8) + 1
+    radius = jnp.sqrt(jnp.sum(f.pos[:, :2] ** 2, axis=-1) + 1e-8)
+    min_wall = jnp.min(state.objectives.storm_radius * math.cos(math.pi / 8.0) - f.pos[:, :2] @ OCT_NORMALS.T, axis=-1)
+    inward = (state.objectives.storm_active & (radius > 0.85 * state.objectives.storm_radius)) | (min_wall < 2.0)
+    inward_sector = jnp.round(jnp.arctan2(-f.pos[:, 1], -f.pos[:, 0]) / (math.pi / 4.0)).astype(jnp.int32)
+    move = jnp.where(inward, jnp.mod(inward_sector, 8) + 1, jnp.where(has_target, move, 0))
+
+    p = state.projectiles
+    from_projectile = f.pos[:, None, :2] - p.pos[None, :, :2]
+    pd2 = jnp.sum(from_projectile ** 2, axis=-1)
+    threat = p.active[None, :] & (p.team[None, :] != f.team[:, None]) & (pd2 < 4.5 ** 2) & (jnp.sum(p.vel[None, :, :2] * from_projectile, axis=-1) > 0.0)
+    threat_idx = jnp.argmin(jnp.where(threat, pd2, jnp.inf), axis=-1)
+    incoming_ang = jnp.arctan2(p.pos[threat_idx, 1] - f.pos[:, 1], p.pos[threat_idx, 0] - f.pos[:, 0])
+    dodge_ang = jnp.arctan2(p.vel[threat_idx, 1], p.vel[threat_idx, 0]) + math.pi / 2.0
+    dodge_move = jnp.mod(jnp.round(dodge_ang / (math.pi / 4.0)).astype(jnp.int32), 8) + 1
+    dodge = jnp.any(threat, axis=-1) & mask.verb[:, VERB_DASH] & mask.move[rows, dodge_move]
+    guard = jnp.any(threat, axis=-1) & ~dodge & mask.verb[:, VERB_GUARD_OR_CANCEL]
+
+    choices = jnp.array([VERB_FIRE_2, VERB_AIR_3, VERB_FIRE_1, VERB_WATER_1, VERB_EARTH_1, VERB_AIR_1, VERB_PRIMARY])
+    available = mask.verb[:, choices] & ((jnp.arange(7)[None, :] >= 2) | (dist[:, None] <= 4.5))
+    offense = choices[jnp.argmax(available, axis=-1)]
+    fire = has_target & f.los_mask[rows, target] & (dist <= 12.0) & jnp.any(available, axis=-1)
+    verb = jnp.where(dodge, VERB_DASH, jnp.where(guard, VERB_GUARD_OR_CANCEL, jnp.where(fire, offense, VERB_IDLE)))
+    move = jnp.where(dodge, dodge_move, move)
+    aim = jnp.where(dodge | guard, angle_to_polar_aim_bin(jnp.where(dodge, dodge_ang, incoming_ang), ref_ang), aim)
+    range_tier = jnp.where(dist <= 4.5, 1, jnp.where(dist <= 8.5, 2, 3))
+
+    def legal(value, allowed, fallback):
+        fallback = jnp.where(allowed[:, fallback], fallback, jnp.argmax(allowed, axis=-1))
+        return jnp.where(allowed[rows, value], value, fallback).astype(jnp.int32)
+
+    return Action(legal(move, mask.move, 0), legal(aim, mask.aim, POLAR_AIM_CENTER_BIN), legal(verb, mask.verb, VERB_IDLE), legal(range_tier, mask.range_tier, 0))
+
+
 def init_rollout_carry(
     rng_key: jnp.ndarray,
     num_envs: int,
@@ -133,6 +199,7 @@ def init_rollout_carry(
     *,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     use_team_symmetry: bool = True,
 ) -> RolloutCarry:
     """Initialize vectorized environments and zero GRU carries."""
@@ -148,7 +215,7 @@ def init_rollout_carry(
             fixed_element_masks.astype(jnp.bool_)[None, :, :], (num_envs, MAX_FIGHTERS, 4)
         )
     else:
-        elem_masks = sample_element_masks(k_elem, num_envs)
+        elem_masks = sample_element_masks(k_elem, num_envs, loadout_probs)
 
     env_state = jax.vmap(reset, in_axes=(0, 0, None, None))(
         env_keys, elem_masks, active_mask, env_config
@@ -278,6 +345,7 @@ def collect_rollout(
     env_config: EnvConfig,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     use_team_symmetry: bool = True,
     train_both_teams: bool = False,
     opponent_policy_fn: OpponentPolicyFn | None = None,
@@ -426,7 +494,7 @@ def collect_rollout(
                 fixed_element_masks.astype(jnp.bool_)[None, :, :], (num_envs, MAX_FIGHTERS, 4)
             )
         else:
-            reset_elem = sample_element_masks(k_elem, num_envs)
+            reset_elem = sample_element_masks(k_elem, num_envs, loadout_probs)
         fresh_states = jax.vmap(reset, in_axes=(0, 0, None, None))(
             reset_keys, reset_elem, active_mask, env_config
         )

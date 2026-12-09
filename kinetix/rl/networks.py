@@ -782,24 +782,34 @@ def sample_action(
     actor: EntityAttentionActor | None = None,
     params: Any = None,
     policy_h: jnp.ndarray | None = None,
+    temperature: float = 1.0,
 ) -> tuple[Action, jnp.ndarray, jnp.ndarray]:
     """Sample masked heads, optionally conditioning aim on the sampled verb."""
     k_move, k_aim, k_verb, k_rt = jax.random.split(rng_key, 4)
+    temperature_scale = jnp.where(jnp.asarray(temperature) > 0.0, temperature, 1.0)
 
-    move = jax.random.categorical(k_move, mask_logits(logits.move, mask.move), axis=-1).astype(jnp.int32)
-    verb = jax.random.categorical(k_verb, mask_logits(logits.verb, mask.verb), axis=-1).astype(jnp.int32)
-    raw_rt = jax.random.categorical(
-        k_rt, mask_logits(logits.range_tier, mask.range_tier), axis=-1
-    ).astype(jnp.int32)
+    def select(key, values, allowed):
+        scaled = values / temperature_scale
+        masked = mask_logits(scaled, allowed)
+        return jnp.where(
+            jnp.asarray(temperature) <= 0.0,
+            jnp.argmax(mask_logits(values, allowed), axis=-1),
+            jax.random.categorical(key, masked, axis=-1),
+        ).astype(jnp.int32)
+
+    move = select(k_move, logits.move, mask.move)
+    verb = select(k_verb, logits.verb, mask.verb)
+    raw_rt = select(k_rt, logits.range_tier, mask.range_tier)
 
     is_ground = VERB_IS_GROUND_TARGETED[jnp.clip(verb, 0, NUM_VERBS - 1)]
     range_tier = jnp.where(is_ground, raw_rt, jnp.int32(0))
 
     if actor is not None:
         logits = logits._replace(aim=actor.apply(params, policy_h, verb, method=EntityAttentionActor.aim_for_verb))
-    aim = jax.random.categorical(k_aim, mask_logits(logits.aim, mask.aim), axis=-1).astype(jnp.int32)
+    aim = select(k_aim, logits.aim, mask.aim)
     action = Action(move=move, aim=aim, verb=verb, range_tier=range_tier)
-    log_prob, entropy = evaluate_actions(logits, mask, action)
+    scoring_logits = jax.tree.map(lambda x: x / temperature_scale, logits)
+    log_prob, entropy = evaluate_actions(scoring_logits, mask, action)
     return action, log_prob, entropy
 
 

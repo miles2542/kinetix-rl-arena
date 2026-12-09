@@ -125,6 +125,29 @@ def _idle_action() -> Action:
     )
 
 
+def test_curriculum_presets_share_one_trace():
+    from kinetix.sim.config import curriculum_env_config
+
+    trace_count = []
+
+    @jax.jit
+    def transition(key, config):
+        trace_count.append(True)
+        initial = reset(key, make_element_masks_1v1(1, 2), config=config)
+        return step(initial, _idle_action(), config)[0]
+
+    for stage, radius, ticks in (("stage0", 11.0, 600), ("stage1", 16.0, 1200), ("stage2", 16.0, 1800)):
+        config = curriculum_env_config(stage)
+        assert float(config.arena_radius) == radius
+        assert int(config.max_ticks) == ticks
+        assert all(not jnp.asarray(x).weak_type for x in config)
+        final = transition(jax.random.PRNGKey(90), config)
+        assert np.isfinite(final.fighters.pos).all()
+    assert len(trace_count) == 1
+    with pytest.raises(ValueError, match="Unknown curriculum"):
+        curriculum_env_config("invalid")
+
+
 def test_determinism_identical_runs():
     cfg = default_config()
     masks = make_element_masks_1v1(0x05, 0x0A)

@@ -27,6 +27,7 @@ from kinetix.rl.eval import (
 from kinetix.rl.networks import NetworkConfig, init_rl_params
 from kinetix.rl.rollout import dummy_bot_action
 from kinetix.sim.config import (
+    EVENT_CAST_RELEASE,
     EVENT_FEINT_CANCEL,
     EVENT_GUARD_BLOCK,
     EVENT_HIT,
@@ -43,6 +44,150 @@ from kinetix.sim.config import (
     VERB_IDLE,
     VERB_PRIMARY,
 )
+
+
+def test_sparring_bot_aim_strafe_dodge_and_masks():
+    import jax.numpy as jnp
+    from kinetix.rl.rollout import sparring_bot_action
+    from kinetix.sim.config import POLAR_AIM_CENTER_BIN, curriculum_env_config
+    from kinetix.sim.env import make_element_masks_1v1, reset
+    from kinetix.sim.obs import get_action_mask
+
+    state = reset(jax.random.PRNGKey(41), make_element_masks_1v1(1, 1), config=curriculum_env_config("stage0"))
+    pos = jnp.array([[-3., 0., 0.], [0., 0., 0.], [3., 0., 0.], [0., 0., 0.]], dtype=jnp.float32)
+    state = state._replace(fighters=state.fighters._replace(pos=pos, vel=jnp.zeros_like(pos), los_mask=jnp.ones((4, 4), dtype=bool)))
+    run = jax.jit(sparring_bot_action)
+    mask = get_action_mask(state)
+    action = run(state, mask, jax.random.PRNGKey(0))
+    assert int(action.aim[0]) == POLAR_AIM_CENTER_BIN
+    assert int(action.move[0]) == 3
+    assert int(run(state._replace(tick=jnp.int32(25)), mask, jax.random.PRNGKey(1)).move[0]) == 7
+    moving_target = state._replace(fighters=state.fighters._replace(vel=state.fighters.vel.at[2, 1].set(5.0)))
+    assert int(run(moving_target, mask, jax.random.PRNGKey(1)).aim[0]) > POLAR_AIM_CENTER_BIN
+    hidden_target = state._replace(fighters=state.fighters._replace(los_mask=state.fighters.los_mask.at[0, 2].set(False)))
+    assert int(run(hidden_target, mask, jax.random.PRNGKey(1)).verb[0]) == VERB_IDLE
+    p = state.projectiles
+    state = state._replace(projectiles=p._replace(active=p.active.at[0].set(True), team=p.team.at[0].set(1), pos=p.pos.at[0].set(jnp.array([0., 0., 0.])), vel=p.vel.at[0].set(jnp.array([-20., 0., 0.]))))
+    action = run(state, mask, jax.random.PRNGKey(2))
+    assert int(action.verb[0]) == VERB_DASH
+    assert int(action.move[0]) in (3, 7)
+    guard_mask = mask._replace(verb=mask.verb.at[:, VERB_DASH].set(False))
+    assert int(run(state, guard_mask, jax.random.PRNGKey(3)).verb[0]) == VERB_GUARD_OR_CANCEL
+    # Arbitrary legal heads exercise fallback selection, including a masked center aim.
+    restricted = jax.tree.map(lambda x: jnp.zeros_like(x).at[:, -1].set(True), mask)
+    for tested_mask in (mask, guard_mask, restricted):
+        out = run(state, tested_mask, jax.random.PRNGKey(4))
+        for values, allowed in zip(out, tested_mask):
+            assert np.isfinite(values).all()
+            assert np.asarray(allowed)[np.arange(4), np.asarray(values)].all()
+    batch = jax.tree.map(lambda x: jnp.stack([x, x]), state)
+    batched = jax.jit(jax.vmap(sparring_bot_action))(batch, jax.tree.map(lambda x: jnp.stack([x, x]), mask), jax.random.split(jax.random.PRNGKey(5), 2))
+    assert batched.aim.shape == (2, 4)
+
+
+def test_sparring_bot_beats_dummy():
+    import jax.numpy as jnp
+    from kinetix.rl.rollout import sparring_bot_action
+    from kinetix.sim.config import curriculum_env_config
+    from kinetix.sim.env import make_element_masks_1v1, reset, step
+    from kinetix.sim.obs import get_action_mask
+
+    cfg = curriculum_env_config("stage0")
+    elements = jnp.stack([make_element_masks_1v1(k, k) for k in (1, 2, 4, 8)] * 2)
+    teams = jnp.array([0] * 4 + [1] * 4)
+
+    @jax.jit
+    def tournament():
+        initial = jax.vmap(reset, in_axes=(0, 0, None, None))(jax.random.split(jax.random.PRNGKey(72), 8), elements, jnp.array([True, False, True, False]), cfg)
+        def macro(st, _):
+            masks = jax.vmap(get_action_mask)(st)
+            keys = jax.random.split(jax.random.PRNGKey(0), 8)
+            a = jax.vmap(sparring_bot_action)(st, masks, keys)
+            b = jax.vmap(dummy_bot_action)(st, masks, keys)
+            action = jax.tree.map(lambda x, y: jnp.where(st.fighters.team == teams[:, None], x, y), a, b)
+            def tick(s, i):
+                act = action._replace(verb=jnp.where(i == 0, action.verb, 0))
+                nxt, _, _, _ = jax.vmap(step, in_axes=(0, 0, None))(s, act, cfg)
+                return nxt, None
+            return jax.lax.scan(tick, st, jnp.arange(2))[0], None
+        return jax.lax.scan(macro, initial, None, length=300)[0]
+
+    final = tournament()
+    assert np.isfinite(final.fighters.pos).all()
+    assert np.mean(np.asarray(final.winner_team) == np.asarray(teams)) >= 0.75
+
+
+def test_behavioral_shot_and_movement_metrics():
+    tr = _make_empty_traces(1, 4)
+    tr["active_alive"][:] = False
+    tr["active_alive"][:, :, 0] = True
+    tr["event_ability_id"] = np.full_like(tr["event_type"], VERB_PRIMARY)
+    tr["actions_move"] = np.zeros((1, 4, 4), dtype=np.int32)
+    tr["actions_move"][0, :, 0] = [1, 3, 3, 0]
+    tr["cast_aim"] = np.full((1, 4, 4), np.pi / 6)
+    tr["ref_ang"] = np.zeros((1, 4, 4))
+    tr["airborne"] = np.zeros((1, 4, 4), dtype=bool)
+    tr["airborne"][0, 0, 0] = True
+    tr["nearest_enemy_los"] = np.ones((1, 4, 4), dtype=bool)
+    tr["nearest_enemy_los"][0, 0, 0] = False
+    for tick, kind, dst in ((0, EVENT_CAST_RELEASE, -1), (1, EVENT_HIT, 2), (2, EVENT_REACTION, 2), (3, EVENT_REACTION, -1)):
+        tr["event_valid"][0, tick, 0] = True
+        tr["event_type"][0, tick, 0] = kind
+        tr["event_src"][0, tick, 0] = 0
+        tr["event_dst"][0, tick, 0] = dst
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.hit_rate == 1.0
+    assert metrics.median_aim_err_deg == pytest.approx(30.0)
+    assert metrics.sharp_flip_rate == 0.5
+    assert metrics.airborne_pct == 0.25
+    assert metrics.pillar_block_rate == 1.0
+    assert metrics.enemy_hit_reaction_count == 1
+    assert metrics.self_combo_reaction_count == 1
+    assert metrics.to_dict()["hit_rate"] == 1.0
+    tr["active_alive"][0, 1, 0] = False
+    assert compute_behavioral_metrics_from_traces(**tr).hit_rate == 1.0
+    tr["valid_tick"][:] = False
+    empty = compute_behavioral_metrics_from_traces(**tr)
+    assert empty.hit_rate == empty.airborne_pct == empty.sharp_flip_rate == 0.0
+
+
+def test_greedy_sampling_and_eval_are_deterministic():
+    import jax.numpy as jnp
+    from kinetix.rl.networks import PolicyLogits, sample_action
+    from kinetix.rl.eval import _get_actor_vs_policy_fn_jit
+    from kinetix.rl.rollout import sparring_bot_action
+    from kinetix.sim.config import curriculum_env_config
+    from kinetix.sim.env import make_element_masks_1v1, reset
+    from kinetix.sim.obs import get_action_mask
+
+    cfg = curriculum_env_config("stage0")
+    elements = make_element_masks_1v1(1, 2)
+    st = reset(jax.random.PRNGKey(81), elements, config=cfg)
+    mask = get_action_mask(st)
+    logits = PolicyLogits(*(jnp.broadcast_to(jnp.arange(x.shape[-1], dtype=jnp.float32), x.shape) for x in mask))
+    a, _, _ = sample_action(jax.random.PRNGKey(1), logits, mask, temperature=0.0)
+    b, _, _ = sample_action(jax.random.PRNGKey(2), logits, mask, temperature=0.0)
+    for x, y in zip(a, b):
+        np.testing.assert_array_equal(x, y)
+    for values, allowed, chosen in zip(logits, mask, a):
+        expected = np.argmax(np.where(np.asarray(allowed), np.asarray(values), -1e9), axis=-1)
+        # Non-ground verbs deliberately canonicalize the unused range head to zero.
+        if chosen is not a.range_tier:
+            np.testing.assert_array_equal(chosen, expected)
+        else:
+            assert int(chosen[0]) == int(expected[0])
+    net = NetworkConfig(d_model=24, num_heads=2, num_attn_layers=1, gru_hidden=32)
+    params = init_rl_params(jax.random.PRNGKey(83), net)
+    run = _get_actor_vs_policy_fn_jit(net, 64, (True, False, True, False), sparring_bot_action, return_traces=True, eval_temperature=0.0)
+    first = run(params.actor, jnp.int32(0), cfg, elements[None], jax.random.PRNGKey(84))
+    second = run(params.actor, jnp.int32(0), cfg, elements[None], jax.random.PRNGKey(84))
+    for x, y in zip(jax.tree.leaves(first), jax.tree.leaves(second)):
+        np.testing.assert_array_equal(x, y)
+    traces = first[1]
+    releases = np.asarray(traces["event_valid"]) & (np.asarray(traces["event_type"]) == EVENT_CAST_RELEASE)
+    assert releases.any()
+    assert releases[1::2].any()
+    assert traces["cast_aim"].shape == (64, 1, 4)
 
 
 def test_eval_macro_steps_keep_two_physics_traces():

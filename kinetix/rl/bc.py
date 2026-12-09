@@ -1,4 +1,4 @@
-"""Pure-JAX behavioral cloning warm-start against dummy_bot_action."""
+"""Pure-JAX behavioral cloning warm-start against a scripted opponent."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from kinetix.rl.rollout import (
     _where_batch,
     step_macro,
     dummy_bot_action,
+    OpponentPolicyFn,
     gather_1v1_both_slots,
     scatter_1v1_both_slots,
 )
@@ -36,7 +37,7 @@ def _sample_elem_masks_from_probs(
 ) -> jnp.ndarray:
     """Sample bool[num_envs, MAX_FIGHTERS, 4] loadout masks from float32[15] probabilities."""
     bits = jnp.arange(4, dtype=jnp.int32)[None, None, :]
-    logits = jnp.log(jnp.maximum(loadout_probs.astype(jnp.float32), jnp.float32(1e-8)))
+    logits = jnp.where(loadout_probs > 0, jnp.log(jnp.maximum(loadout_probs.astype(jnp.float32), jnp.float32(1e-8))), -jnp.inf)
     ints = jax.random.categorical(rng_key, logits, shape=(num_envs, MAX_FIGHTERS)) + 1
     return ((ints[..., None] >> bits) & 1).astype(jnp.bool_)
 
@@ -53,8 +54,9 @@ def bc_warmstart_actor(
     rollout_len: int = 16,
     action_repeat: int = 2,
     lr: float = 1e-3,
+    bot_fn: OpponentPolicyFn = dummy_bot_action,
 ) -> tuple[Any, dict[str, Any]]:
-    """Warm-start actor_params via JIT-compiled DAgger-style BC against dummy_bot_action."""
+    """Warm-start actor_params via JIT-compiled DAgger-style BC against bot_fn."""
     if num_steps <= 0:
         return actor_params, {
             "bc_loss": 0.0,
@@ -149,7 +151,7 @@ def bc_warmstart_actor(
                 )
 
                 dummy_keys = jax.random.split(k_dum, batch_envs)
-                dummy_act = jax.vmap(dummy_bot_action)(e_state, amask, dummy_keys)
+                dummy_act = jax.vmap(bot_fn)(e_state, amask, dummy_keys)
                 dummy_act_2 = gather_1v1_both_slots(dummy_act, slot_axis=1)
 
                 a_out = actor.apply(params, obs_2, a_carry, prev_done_2)

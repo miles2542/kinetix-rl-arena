@@ -436,6 +436,7 @@ def make_ppo_train_step(
     tx: optax.GradientTransformation,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ):
     """Build a single-device @jax.jit PPO train step taking (train_state, rollout_carry, opponent_params)."""
@@ -458,6 +459,7 @@ def make_ppo_train_step(
             env_config=env_config,
             active_mask=active_mask,
             fixed_element_masks=fixed_element_masks,
+            loadout_probs=loadout_probs,
             use_team_symmetry=ppo_config.use_team_symmetry,
             train_both_teams=ppo_config.train_both_teams,
             opponent_policy_fn=opponent_policy_fn,
@@ -506,6 +508,7 @@ def make_sharded_train_step(
     tx: optax.GradientTransformation,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ):
     """Build a JIT-compiled jax.shard_map PPO step with pmean gradient/metric sync across ('devices',).
@@ -536,6 +539,7 @@ def make_sharded_train_step(
             env_config=env_config,
             active_mask=active_mask,
             fixed_element_masks=fixed_element_masks,
+            loadout_probs=loadout_probs,
             use_team_symmetry=ppo_config.use_team_symmetry,
             train_both_teams=ppo_config.train_both_teams,
             opponent_policy_fn=opponent_policy_fn,

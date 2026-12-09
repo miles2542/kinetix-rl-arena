@@ -285,3 +285,31 @@ class EnvConfig(NamedTuple):
 def default_config(balance_mode: int = BALANCE_COMPETITIVE) -> EnvConfig:
     """Create a default EnvConfig with the chosen balance_mode."""
     return EnvConfig(balance_mode=jnp.int32(balance_mode))
+
+
+def curriculum_env_config(stage: str, balance_mode: int = BALANCE_COMPETITIVE) -> EnvConfig:
+    """Return shape-compatible arena and reward presets for progressive training."""
+    presets = {
+        "stage0": dict(arena_radius=11.0, enable_monoliths=False, plinth_height=0.0,
+                       shrine_activate_tick=9999, spawn_dist_min=6.0, spawn_dist_max=7.5,
+                       max_ticks=600, storm_start_tick=9999, storm_end_tick=9999,
+                       storm_start_radius=11.0, reward_blind_cast_penalty=0.003,
+                       reward_hit_confirm=0.02, reward_engage_shaping=0.01),
+        "stage1": dict(arena_radius=16.0, enable_monoliths=True, plinth_height=1.2,
+                       shrine_activate_tick=300, spawn_dist_min=10.0, spawn_dist_max=16.0,
+                       max_ticks=1200, storm_start_tick=1200, storm_end_tick=1800,
+                       reward_blind_cast_penalty=0.001, reward_hit_confirm=0.005,
+                       reward_engage_shaping=0.003),
+        "stage2": dict(arena_radius=16.0, enable_monoliths=True, plinth_height=1.2,
+                       shrine_activate_tick=300, spawn_dist_min=0.0, spawn_dist_max=0.0,
+                       max_ticks=1800, storm_start_tick=1200, storm_end_tick=1800,
+                       reward_blind_cast_penalty=0.0, reward_hit_confirm=0.0,
+                       reward_engage_shaping=0.0),
+    }
+    if stage not in presets:
+        raise ValueError(f"Unknown curriculum stage: {stage!r}")
+    config = default_config(balance_mode)
+    return config._replace(**{
+        name: jnp.asarray(value, dtype=getattr(config, name).dtype)
+        for name, value in presets[stage].items()
+    })

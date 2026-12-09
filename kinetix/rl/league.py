@@ -54,7 +54,8 @@ class LeagueConfig:
     mode: str = "joint"  # "specialist" | "joint" | "exploiter"
     specialist_mask: int = 1  # 1..15
     specialist_opponent_mode: str = "all_single"  # "mirror" | "all_single" | "all_15"
-    inverse_winrate_alpha: float = 1.0
+    inverse_winrate_alpha: float = 0.3
+    loadout_subset: str = "all"
     winrate_ema_decay: float = 0.9
     num_blocks: int | None = None  # Active opponent blocks K_active (defaults to pool_size)
 
@@ -335,6 +336,7 @@ def compute_loadout_sampling_probs(
     mode: str = "joint",
     specialist_mask: int = 1,
     alpha: float = 1.0,
+    loadout_subset: str = "all",
 ) -> jnp.ndarray:
     """Compute float32[15] sampling probabilities over element bitmasks 1..15."""
     if mode == "specialist":
@@ -347,13 +349,14 @@ def compute_loadout_sampling_probs(
     if mode not in ("joint", "exploiter"):
         raise ValueError(f"Unknown league mode: {mode!r}")
 
-    if loadout_winrates is None:
-        return jnp.full((_NUM_LOADOUTS,), 1.0 / _NUM_LOADOUTS, dtype=jnp.float32)
-
-    w = np.clip(np.asarray(loadout_winrates, dtype=np.float64), 0.05, 0.95)
+    w = np.full((_NUM_LOADOUTS,), 0.5) if loadout_winrates is None else np.clip(np.asarray(loadout_winrates, dtype=np.float64), 0.05, 0.95)
     if w.shape != (_NUM_LOADOUTS,):
         raise ValueError(f"loadout_winrates must have shape ({_NUM_LOADOUTS},), got {w.shape}")
     raw = np.power(1.0 - w, alpha)
+    if loadout_subset not in ("all", "single", "single_dual"):
+        raise ValueError(f"Unknown loadout subset: {loadout_subset!r}")
+    max_elements = {"all": 4, "single": 1, "single_dual": 2}[loadout_subset]
+    raw *= np.array([k.bit_count() <= max_elements for k in range(1, 16)])
     probs = raw / float(np.sum(raw))
     return jnp.asarray(probs, dtype=jnp.float32)
 
@@ -383,6 +386,7 @@ def compute_opponent_loadout_probs(
         mode=config.mode,
         specialist_mask=config.specialist_mask,
         alpha=config.inverse_winrate_alpha,
+        loadout_subset=config.loadout_subset,
     )
 
 
@@ -396,13 +400,11 @@ def sample_league_element_masks(
 ) -> jnp.ndarray:
     """Sample bool[num_envs, MAX_FIGHTERS, 4] loadout masks without shape recompilation."""
     bits = jnp.arange(4, dtype=jnp.int32)[None, None, :]
-    l_logits = jnp.log(jnp.maximum(loadout_probs.astype(jnp.float32), jnp.float32(1e-8)))
+    l_logits = jnp.where(loadout_probs > 0, jnp.log(jnp.maximum(loadout_probs, jnp.float32(1e-8))), -jnp.inf)
 
     if opponent_loadout_probs is not None and learner_team is not None:
         k_l, k_o = jax.random.split(rng_key)
-        o_logits = jnp.log(
-            jnp.maximum(opponent_loadout_probs.astype(jnp.float32), jnp.float32(1e-8))
-        )
+        o_logits = jnp.where(opponent_loadout_probs > 0, jnp.log(jnp.maximum(opponent_loadout_probs, jnp.float32(1e-8))), -jnp.inf)
         l_ints = jax.random.categorical(k_l, l_logits, shape=(num_envs, MAX_FIGHTERS)) + 1
         o_ints = jax.random.categorical(k_o, o_logits, shape=(num_envs, MAX_FIGHTERS)) + 1
         slot_teams = jnp.array([0, 0, 1, 1], dtype=jnp.int8)[None, :]
