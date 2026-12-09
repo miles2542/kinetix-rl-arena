@@ -725,6 +725,8 @@ def _run_smoke(
         planned_updates = int(args.max_steps)
     elif args.max_env_steps is not None:
         planned_updates = max(1, math.ceil(args.max_env_steps / max(total_envs * rollout_len, 1)))
+    if args.dummy_mix_interval > 0 and planned_updates > 0:
+        planned_updates += planned_updates // int(args.dummy_mix_interval)
     if args.dummy_ppo_steps > 0:
         planned_updates += int(args.dummy_ppo_steps)
     lr_decay_steps = (
@@ -918,6 +920,8 @@ def _run_league_train(
         planned_updates = int(args.max_steps)
     elif args.max_env_steps is not None:
         planned_updates = max(1, math.ceil(args.max_env_steps / max(total_envs * rollout_len, 1)))
+    if args.dummy_mix_interval > 0 and planned_updates > 0:
+        planned_updates += planned_updates // int(args.dummy_mix_interval)
     if args.dummy_ppo_steps > 0:
         planned_updates += int(args.dummy_ppo_steps)
     lr_decay_steps = (
@@ -1554,7 +1558,7 @@ def _run_inline_league_eval(
             anchors,
             net_config=net_config,
             env_config=env_config,
-            matches_per_anchor=8,
+            matches_per_anchor=24,
             max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
             anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
@@ -1572,7 +1576,7 @@ def _run_inline_league_eval(
         if args.eval_greedy:
             payload["greedy"] = evaluate_vs_anchors(
                 actor_params, anchors, net_config=net_config, env_config=env_config,
-                matches_per_anchor=8, max_ticks=_resolve_eval_max_ticks(args, env_config),
+                matches_per_anchor=24, max_ticks=_resolve_eval_max_ticks(args, env_config),
                 seed=args.seed + step_num, anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args), eval_temperature=0.0,
             )
         _emit_json("joint_eval", **payload)
