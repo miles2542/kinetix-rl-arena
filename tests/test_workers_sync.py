@@ -30,6 +30,19 @@ from scripts import colab_run  # noqa: E402
 REPO_ID = "miles2542/kinetix-rl-arena-artifacts"
 
 
+@pytest.mark.parametrize("stage,ticks", [("stage0", 600), ("stage1", 1200), ("stage2", 1800)])
+def test_eval_tick_limit_defaults_to_curriculum(stage, ticks):
+    from kinetix.sim.config import curriculum_env_config
+    from kinetix.workers.train_worker import _resolve_eval_max_ticks
+
+    cfg = curriculum_env_config(stage)
+    args = parse_args(["--curriculum-stage", stage])
+    assert args.eval_max_ticks is None
+    assert _resolve_eval_max_ticks(args, cfg) == ticks
+    args = parse_args(["--curriculum-stage", stage, "--eval-max-ticks", "42"])
+    assert _resolve_eval_max_ticks(args, cfg) == 42
+
+
 def test_curriculum_cli_and_strict_anchor_gate():
     from kinetix.workers.train_worker import _qualifies_as_anchor, _selected_sparring_bot
     from kinetix.rl.rollout import dummy_bot_action, sparring_bot_action

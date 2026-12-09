@@ -56,6 +56,7 @@ from kinetix.sim.config import (
     loadout_name,
 )
 from kinetix.sim.env import MOVE_VECS, make_element_masks_1v1, reset, step
+from kinetix.sim.abilities import VERB_IS_AIMED, VERB_IS_GROUND_TARGETED
 from kinetix.sim.arena import ground_height_at
 from kinetix.sim.obs import build_actor_observation, compute_reference_bearing, get_action_mask
 from kinetix.sim.physics import safe_norm
@@ -305,6 +306,7 @@ def compute_behavioral_metrics_from_traces(
     event_ability_id: np.ndarray | None = None,
     actions_move: np.ndarray | None = None,
     cast_aim: np.ndarray | None = None,
+    cast_range_tier: np.ndarray | None = None,
     ref_ang: np.ndarray | None = None,
     airborne: np.ndarray | None = None,
     nearest_enemy_los: np.ndarray | None = None,
@@ -505,11 +507,15 @@ def compute_behavioral_metrics_from_traces(
     release_count = int(releases.sum())
     hits = scoped_events & (ev_type == EVENT_HIT) & (ev_src != ev_dst) & (abilities != VERB_DASH)
     hit_rate = float(hits.sum() / release_count) if release_count else 0.0
+    aimed_releases = releases & np.asarray(VERB_IS_AIMED)[abilities]
+    if cast_range_tier is not None:
+        self_targeted = np.take_along_axis(np.asarray(cast_range_tier), src_slot, axis=2) == 0
+        aimed_releases &= ~(np.asarray(VERB_IS_GROUND_TARGETED)[abilities] & self_targeted)
     aim_errors = np.empty(0)
     if cast_aim is not None and ref_ang is not None:
         delta = np.asarray(cast_aim) - np.asarray(ref_ang)
         errors = np.abs((delta + np.pi) % (2 * np.pi) - np.pi) * (180.0 / np.pi)
-        aim_errors = np.take_along_axis(errors, src_slot, axis=2)[releases]
+        aim_errors = np.take_along_axis(errors, src_slot, axis=2)[aimed_releases]
     sharp_flip_rate = 0.0
     if actions_move is not None:
         moves = np.asarray(actions_move, dtype=np.int32)
@@ -520,16 +526,23 @@ def compute_behavioral_metrics_from_traces(
     airborne_pct = float(np.sum(np.asarray(airborne) & slot_active) / max(int(slot_active.sum()), 1)) if airborne is not None else 0.0
     blocked_count = 0
     if nearest_enemy_los is not None:
-        blocked_count = int(np.sum(releases & ~np.take_along_axis(np.asarray(nearest_enemy_los), src_slot, axis=2)))
+        blocked_count = int(np.sum(aimed_releases & ~np.take_along_axis(np.asarray(nearest_enemy_los), src_slot, axis=2)))
+    scoped_self_combos = sum(
+        _is_self_combo_reaction(
+            int(ev_src[m, t, e]), int(ev_dst[m, t, e]), element_mask_b[m], team_id_i[m, t],
+            reaction_id=int(ev_rx_id[m, t, e]) if ev_rx_id is not None else None,
+        )
+        for m, t, e in np.argwhere(scoped_events & (ev_type == EVENT_REACTION))
+    )
 
     return BehavioralMetrics(
         hit_rate=hit_rate,
         median_aim_err_deg=float(np.median(aim_errors)) if aim_errors.size else 0.0,
         sharp_flip_rate=sharp_flip_rate,
         airborne_pct=airborne_pct,
-        pillar_block_rate=float(blocked_count / max(release_count, 1)),
+        pillar_block_rate=float(blocked_count / max(int(aimed_releases.sum()), 1)),
         enemy_hit_reaction_count=int(np.sum(scoped_events & (ev_type == EVENT_REACTION) & (ev_dst >= 0))),
-        self_combo_reaction_count=int(np.sum(scoped_events & (ev_type == EVENT_REACTION) & (ev_dst < 0))),
+        self_combo_reaction_count=int(scoped_self_combos),
         ability_entropy_nats=entropy_nats,
         ability_entropy_norm=entropy_norm,
         dead_slot_rate=dead_slot_rate,
@@ -589,6 +602,7 @@ def _build_tick_trace(
         "event_ability_id": info.events.ability_id,
         "actions_move": action.move,
         "cast_aim": next_st.fighters.cast_aim,
+        "cast_range_tier": next_st.fighters.cast_range_tier,
         "ref_ang": jax.vmap(compute_reference_bearing)(f)[0],
         "airborne": f.pos[..., 2] > ground + 0.15,
         "nearest_enemy_los": nearest_los,

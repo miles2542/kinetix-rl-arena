@@ -142,13 +142,52 @@ def test_behavioral_shot_and_movement_metrics():
     assert metrics.airborne_pct == 0.25
     assert metrics.pillar_block_rate == 1.0
     assert metrics.enemy_hit_reaction_count == 1
-    assert metrics.self_combo_reaction_count == 1
+    assert metrics.self_combo_reaction_count == 0
     assert metrics.to_dict()["hit_rate"] == 1.0
     tr["active_alive"][0, 1, 0] = False
     assert compute_behavioral_metrics_from_traces(**tr).hit_rate == 1.0
     tr["valid_tick"][:] = False
     empty = compute_behavioral_metrics_from_traces(**tr)
     assert empty.hit_rate == empty.airborne_pct == empty.sharp_flip_rate == 0.0
+
+
+def test_aim_metrics_exclude_unaimed_and_self_targeted_casts():
+    from kinetix.sim.config import VERB_AIR_2, VERB_EARTH_3
+
+    tr = _make_empty_traces(1, 4)
+    tr["event_ability_id"] = np.zeros_like(tr["event_type"])
+    tr["cast_range_tier"] = np.zeros((1, 4, 4), dtype=np.uint8)
+    tr["cast_aim"] = np.full((1, 4, 4), np.pi)
+    tr["cast_aim"][0, :2, 0] = np.pi / 6
+    tr["ref_ang"] = np.zeros((1, 4, 4))
+    tr["nearest_enemy_los"] = np.zeros((1, 4, 4), dtype=bool)
+    tr["nearest_enemy_los"][0, 0, 0] = True
+    for tick, verb, tier in ((0, VERB_PRIMARY, 0), (1, VERB_AIR_2, 1), (2, VERB_AIR_2, 0), (3, VERB_EARTH_3, 1)):
+        tr["event_valid"][0, tick, 0] = True
+        tr["event_type"][0, tick, 0] = EVENT_CAST_RELEASE
+        tr["event_src"][0, tick, 0] = 0
+        tr["event_ability_id"][0, tick, 0] = verb
+        tr["cast_range_tier"][0, tick, 0] = tier
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.median_aim_err_deg == pytest.approx(30.0)
+    assert metrics.pillar_block_rate == 0.5
+
+
+def test_self_combo_count_requires_reaction_elements_and_respects_scope():
+    tr = _make_empty_traces(2, 2)
+    tr["element_mask"][:, 0, 0] = True
+    tr["element_mask"][0, 0, 3] = True
+    tr["event_reaction_id"] = np.full_like(tr["event_type"], REACTION_FIRESTORM)
+    tr["event_valid"][:, :, 0] = True
+    tr["event_type"][:, :, 0] = EVENT_REACTION
+    tr["event_src"][:, :, 0] = 0
+    tr["event_dst"][:, 0, 0] = -1
+    tr["event_dst"][:, 1, 0] = 2
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.self_combo_reaction_count == 2
+    assert metrics.enemy_hit_reaction_count == 2
+    tr["fighter_mask"] = np.array([[False, False, True, False]] * 2)
+    assert compute_behavioral_metrics_from_traces(**tr).self_combo_reaction_count == 0
 
 
 def test_greedy_sampling_and_eval_are_deterministic():

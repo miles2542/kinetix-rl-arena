@@ -227,8 +227,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-max-ticks",
         type=int,
-        default=1200,
-        help="Maximum match ticks in eval mode.",
+        default=None,
+        help="Maximum match ticks in eval mode (defaults to the curriculum stage limit).",
     )
     parser.add_argument(
         "--seed",
@@ -246,6 +246,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return build_arg_parser().parse_args(argv)
+
+
+def _resolve_eval_max_ticks(args: argparse.Namespace, env_config: EnvConfig) -> int:
+    return int(env_config.max_ticks) if args.eval_max_ticks is None else args.eval_max_ticks
 
 
 def compute_deadline(
@@ -1255,7 +1259,8 @@ def _run_league_train(
 
     host_state = jax.device_get(sharded_state)
     final_step = int(host_state.step)
-    if best_params is not None and args.run_final_eval:
+    will_run_final_eval = args.run_final_eval or (registry is not None and (args.register_as_anchor or args.mode == "joint"))
+    if best_params is not None and will_run_final_eval:
         final_check = _run_inline_league_eval(
             args,
             host_state.params.actor,
@@ -1352,7 +1357,7 @@ def _run_league_train(
     )
 
     eval_payload = None
-    if args.run_final_eval or (registry is not None and (args.register_as_anchor or args.mode == "joint")):
+    if will_run_final_eval:
         eval_filename = (
             "specialist_eval.json" if args.mode == "specialist" else "joint_eval.json"
         )
@@ -1478,7 +1483,7 @@ def _run_inline_league_eval(
             net_config=net_config,
             env_config=env_config,
             matches_per_opponent=16,
-            max_ticks=args.eval_max_ticks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
         )
         if args.sparring_bot == "sparring":
@@ -1487,14 +1492,14 @@ def _run_inline_league_eval(
             report["vs_sparring_bot"] = evaluate_specialist_vs_dummy(
                 actor_params, sparring_bot_action, specialist_mask=args.specialist_mask,
                 net_config=net_config, env_config=env_config, matches_per_opponent=16,
-                max_ticks=args.eval_max_ticks, seed=args.seed + step_num,
+                max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed + step_num,
             )["win_rate"]
         report["step"] = int(step_num)
         if args.eval_greedy:
             report["greedy"] = evaluate_specialist_vs_dummy(
                 actor_params, _selected_sparring_bot(args), specialist_mask=args.specialist_mask,
                 net_config=net_config, env_config=env_config, matches_per_opponent=16,
-                max_ticks=args.eval_max_ticks, seed=args.seed + step_num, eval_temperature=0.0,
+                max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed + step_num, eval_temperature=0.0,
             )
         _emit_json("specialist_eval", **report)
         if output_path is not None:
@@ -1514,7 +1519,7 @@ def _run_inline_league_eval(
             net_config=net_config,
             env_config=env_config,
             matches_per_anchor=8,
-            max_ticks=args.eval_max_ticks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
             anchor_masks=spec_masks,
         )
@@ -1531,7 +1536,7 @@ def _run_inline_league_eval(
         if args.eval_greedy:
             payload["greedy"] = evaluate_vs_anchors(
                 actor_params, anchors, net_config=net_config, env_config=env_config,
-                matches_per_anchor=8, max_ticks=args.eval_max_ticks,
+                matches_per_anchor=8, max_ticks=_resolve_eval_max_ticks(args, env_config),
                 seed=args.seed + step_num, anchor_masks=spec_masks, eval_temperature=0.0,
             )
         _emit_json("joint_eval", **payload)
@@ -1698,7 +1703,7 @@ def _run_eval_mode(
         net_config=net_config,
         env_config=env_config,
         matches_per_pair=args.eval_matches_per_pair,
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
     )
     anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
@@ -1712,7 +1717,7 @@ def _run_eval_mode(
         net_config=net_config,
         env_config=env_config,
         matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
         anchor_masks=spec_masks,
     )
@@ -1722,13 +1727,13 @@ def _run_eval_mode(
     if args.eval_greedy:
         greedy = evaluate_15x15_round_robin(
             rl_params.actor, net_config=net_config, env_config=env_config,
-            matches_per_pair=args.eval_matches_per_pair, max_ticks=args.eval_max_ticks,
+            matches_per_pair=args.eval_matches_per_pair, max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed, eval_temperature=0.0,
         ).to_dict()
         greedy["anchor_eval"] = evaluate_vs_anchors(
             rl_params.actor, anchors, net_config=net_config, env_config=env_config,
             matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
-            max_ticks=args.eval_max_ticks, seed=args.seed, anchor_masks=spec_masks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed, anchor_masks=spec_masks,
             eval_temperature=0.0,
         )
         eval_dict["greedy"] = greedy
@@ -1790,7 +1795,7 @@ def _run_eval_mode(
         top_k=5,
         net_config=net_config,
         env_config=env_config,
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
         output_dir=replays_dir,
     )
