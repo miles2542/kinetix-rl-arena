@@ -169,6 +169,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Cosine LR decay final multiplier (e.g. 0.1 decays 3e-4 -> 3e-5 over --max-env-steps; 1.0 = constant).",
     )
     parser.add_argument(
+        "--fresh",
+        action="store_true",
+        help="Start from scratch without resuming an existing checkpoint from HF Hub or local work_dir.",
+    )
+    parser.add_argument(
         "--snapshot-id",
         type=str,
         default=None,
@@ -887,9 +892,12 @@ def _run_league_train(
 
     mode_key = _mode_key(args.mode, args.specialist_mask)
     local_latest_dir = args.work_dir / "checkpoints" / "latest" / mode_key
-    train_state, reg_data = _try_resume_train_state(
-        args, train_state, registry, local_latest_dir, mode_key
-    )
+    if args.fresh:
+        reg_data = registry.load_registry()[0] if registry is not None else None
+    else:
+        train_state, reg_data = _try_resume_train_state(
+            args, train_state, registry, local_latest_dir, mode_key
+        )
     if args.bc_warmstart_steps > 0 and int(train_state.step) == 0:
         from kinetix.rl.bc import bc_warmstart_actor
 
@@ -1727,6 +1735,17 @@ def _run_eval_mode(
                 f"replays/eval_{int(time.time())}",
                 commit_message="Upload curated high-drama .kxr replays",
             )
+        report_dir = args.work_dir / "eval_report_bundle"
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "eval_report.json").write_text(
+            eval_report_path.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        report_sub = args.snapshot_id or "latest"
+        registry.upload_artifact_bundle(
+            report_dir,
+            f"eval_reports/{report_sub}",
+            commit_message=f"Upload eval_report.json for {report_sub}",
+        )
         registry.record_eval_report(eval_dict)
 
     elapsed = time.monotonic() - t0
