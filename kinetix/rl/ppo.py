@@ -48,6 +48,8 @@ class PPOConfig:
     ent_coef: float = 0.01
     max_grad_norm: float = 0.5
     learning_rate: float = 3e-4
+    lr_decay_steps: int = 0
+    lr_end_factor: float = 0.1
     adam_eps: float = 1e-5
     use_team_symmetry: bool = True
     train_both_teams: bool = False
@@ -62,10 +64,17 @@ class TrainState(NamedTuple):
 
 
 def build_optimizer(config: PPOConfig) -> optax.GradientTransformation:
-    """Build FP32 gradient-clipped Adam optimizer."""
+    """Build FP32 gradient-clipped Adam optimizer with optional cosine LR decay."""
+    lr_schedule: float | optax.Schedule = config.learning_rate
+    if config.lr_decay_steps > 0 and config.lr_end_factor < 1.0:
+        lr_schedule = optax.cosine_decay_schedule(
+            init_value=config.learning_rate,
+            decay_steps=config.lr_decay_steps,
+            alpha=config.lr_end_factor,
+        )
     return optax.chain(
         optax.clip_by_global_norm(config.max_grad_norm),
-        optax.adam(learning_rate=config.learning_rate, eps=config.adam_eps),
+        optax.adam(learning_rate=lr_schedule, eps=config.adam_eps),
     )
 
 

@@ -163,6 +163,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="PPO entropy bonus coefficient (default 0.001 for 4-head factored action space).",
     )
     parser.add_argument(
+        "--lr-end-factor",
+        type=float,
+        default=1.0,
+        help="Cosine LR decay final multiplier (e.g. 0.1 decays 3e-4 -> 3e-5 over --max-env-steps; 1.0 = constant).",
+    )
+    parser.add_argument(
         "--snapshot-id",
         type=str,
         default=None,
@@ -659,12 +665,26 @@ def _run_smoke(
 
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
+    planned_updates = 0
+    if args.max_steps is not None:
+        planned_updates = int(args.max_steps)
+    elif args.max_env_steps is not None:
+        planned_updates = max(1, math.ceil(args.max_env_steps / max(total_envs * rollout_len, 1)))
+    if args.dummy_ppo_steps > 0:
+        planned_updates += int(args.dummy_ppo_steps)
+    lr_decay_steps = (
+        planned_updates * num_epochs * num_minibatches
+        if (args.lr_end_factor < 1.0 and planned_updates > 0)
+        else 0
+    )
     ppo_config = PPOConfig(
         num_envs=total_envs,
         rollout_len=rollout_len,
         num_minibatches=num_minibatches,
         num_epochs=num_epochs,
         ent_coef=args.ent_coef,
+        lr_decay_steps=lr_decay_steps,
+        lr_end_factor=args.lr_end_factor,
     )
     league_cfg = LeagueConfig(pool_size=pool_size, mode="joint", num_blocks=active_blocks)
 
@@ -833,12 +853,26 @@ def _run_league_train(
     total_envs = envs_per_dev * num_devices
     env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
+    planned_updates = 0
+    if args.max_steps is not None:
+        planned_updates = int(args.max_steps)
+    elif args.max_env_steps is not None:
+        planned_updates = max(1, math.ceil(args.max_env_steps / max(total_envs * rollout_len, 1)))
+    if args.dummy_ppo_steps > 0:
+        planned_updates += int(args.dummy_ppo_steps)
+    lr_decay_steps = (
+        planned_updates * num_epochs * num_minibatches
+        if (args.lr_end_factor < 1.0 and planned_updates > 0)
+        else 0
+    )
     ppo_config = PPOConfig(
         num_envs=total_envs,
         rollout_len=rollout_len,
         num_minibatches=num_minibatches,
         num_epochs=num_epochs,
         ent_coef=args.ent_coef,
+        lr_decay_steps=lr_decay_steps,
+        lr_end_factor=args.lr_end_factor,
     )
     league_cfg = LeagueConfig(
         pool_size=pool_size,
@@ -990,6 +1024,8 @@ def _run_league_train(
     sharded_loadout_probs: Any = None
     total_episodes_completed = 0.0
     ep_window: deque[tuple[float, float]] = deque(maxlen=20)
+    best_eval_score = -1.0
+    best_params: RLParams | None = None
 
     while True:
         if args.max_steps is not None and steps_done >= args.max_steps:
@@ -1141,7 +1177,7 @@ def _run_league_train(
 
         if args.eval_interval_steps > 0 and steps_done % args.eval_interval_steps == 0:
             host_eval_state = jax.device_get(sharded_state)
-            _run_inline_league_eval(
+            eval_res = _run_inline_league_eval(
                 args,
                 host_eval_state.params.actor,
                 net_config=net_config,
@@ -1152,6 +1188,13 @@ def _run_league_train(
                 zero_nan_ok=zero_nan_ok,
                 output_path=None,
             )
+            if eval_res is not None:
+                score = float(
+                    eval_res.get("overall_win_rate", eval_res.get("win_rate", -1.0))
+                )
+                if score > best_eval_score:
+                    best_eval_score = score
+                    best_params = host_eval_state.params
 
         if time.monotonic() - last_ckpt_time >= ckpt_interval_s:
             host_state = jax.device_get(sharded_state)
@@ -1180,6 +1223,30 @@ def _run_league_train(
 
     host_state = jax.device_get(sharded_state)
     final_step = int(host_state.step)
+    if best_params is not None and args.run_final_eval:
+        final_check = _run_inline_league_eval(
+            args,
+            host_state.params.actor,
+            net_config=net_config,
+            env_config=env_config,
+            registry=registry,
+            step_num=final_step,
+            last_metrics=last_metrics,
+            zero_nan_ok=zero_nan_ok,
+            output_path=None,
+        )
+        final_score = (
+            float(final_check.get("overall_win_rate", final_check.get("win_rate", -1.0)))
+            if final_check is not None
+            else -1.0
+        )
+        if best_eval_score > final_score:
+            _emit_json(
+                "restored_best_checkpoint",
+                best_eval_score=round(best_eval_score, 4),
+                final_score=round(final_score, 4),
+            )
+            host_state = host_state._replace(params=best_params)
     save_checkpoint(
         local_latest_dir,
         host_state.params,
