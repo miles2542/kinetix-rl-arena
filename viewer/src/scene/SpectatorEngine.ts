@@ -136,7 +136,10 @@ export class SpectatorEngine {
   public async init(): Promise<void> {
     if (this.initialized) return;
     await this.renderer.init();
-    if (this.disposed) return;
+    if (this.disposed) {
+      this.renderer.dispose();
+      return;
+    }
 
     const isWebGPU = Boolean((this.renderer.backend as { isWebGPUBackend?: boolean })?.isWebGPUBackend);
     this.callbacks.onBackendReady?.(isWebGPU ? 'WebGPU' : 'WebGL2');
@@ -314,7 +317,7 @@ export class SpectatorEngine {
     this.fighterRigs.forEach((r) => r.dispose());
     this.vfx.dispose();
     this.aiOverlay.dispose();
-    this.renderer.dispose();
+    if (this.initialized) this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);
     }
