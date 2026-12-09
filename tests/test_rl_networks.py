@@ -54,6 +54,40 @@ from kinetix.sim.types import Action, ActionMask
 COMPACT_CFG = NetworkConfig(d_model=32, num_heads=4, num_attn_layers=2, gru_hidden=48, ffn_mult=2)
 
 
+@pytest.mark.parametrize("verb,tier,aimed", [(0, 0, False), (2, 0, False), (12, 0, False), (14, 0, False), (1, 0, True), (4, 0, True), (14, 1, True)])
+def test_aim_probability_and_entropy_gating(verb, tier, aimed):
+    logits = PolicyLogits(jnp.zeros((1, 9)), jnp.zeros((1, NUM_AIM)), jnp.zeros((1, 16)), jnp.zeros((1, 4)))
+    mask = ActionMask(*(jnp.ones_like(x, dtype=jnp.bool_) for x in logits))
+    action = Action(jnp.array([0]), jnp.array([16]), jnp.array([verb]), jnp.array([tier]))
+    lp, ent = evaluate_actions(logits, mask, action)
+    single_aim = mask._replace(aim=jnp.arange(NUM_AIM)[None, :] == 16)
+    base_lp, base_ent = evaluate_actions(logits, single_aim, action)
+    expected = np.log(NUM_AIM) if aimed else 0.0
+    np.testing.assert_allclose(lp - base_lp, -expected, atol=1e-6)
+    np.testing.assert_allclose(ent - base_ent, expected, atol=1e-6)
+
+
+def test_verb_conditioned_aim_sampling_and_idle_bias():
+    assert ARCH_VERSION == 3
+    params = init_rl_params(jax.random.PRNGKey(901), COMPACT_CFG)
+    actor = EntityAttentionActor(config=COMPACT_CFG)
+    bias = params.actor["params"]["head_verb"]["bias"]
+    np.testing.assert_array_equal(bias, np.array([1.5] + [0.0] * 15))
+    state = reset(jax.random.PRNGKey(902), make_element_masks_1v1(15, 15))
+    obs = build_actor_observation(state, default_config())
+    carry = init_actor_carry((4,), COMPACT_CFG)
+    done = jnp.zeros(4, dtype=jnp.bool_)
+    out = actor.apply(params.actor, obs, carry, done)
+    action, lp, ent = sample_action(jax.random.PRNGKey(903), out.logits, get_action_mask(state), actor=actor, params=params.actor, policy_h=out.policy_h)
+    conditioned = actor.apply(params.actor, obs, carry, done, action_verb=action.verb)
+    expected_lp, expected_ent = evaluate_actions(conditioned.logits, get_action_mask(state), action)
+    np.testing.assert_allclose(lp, expected_lp, atol=1e-6)
+    np.testing.assert_allclose(ent, expected_ent, atol=1e-6)
+    aim0 = actor.apply(params.actor, out.policy_h, jnp.zeros(4, dtype=jnp.int32), method=EntityAttentionActor.aim_for_verb)
+    aim1 = actor.apply(params.actor, out.policy_h, jnp.ones(4, dtype=jnp.int32), method=EntityAttentionActor.aim_for_verb)
+    assert not np.allclose(aim0, aim1)
+
+
 def test_actor_critic_shapes_1v1_and_2v2_parity() -> None:
     configure_jax_fp32()
     cfg = NetworkConfig()  # Default production widths: d=128, heads=4, layers=2, gru=192

@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 
 from kinetix.rl.checkpoint import configure_jax_fp32
-from kinetix.sim.abilities import VERB_IS_GROUND_TARGETED
+from kinetix.sim.abilities import VERB_IS_AIMED, VERB_IS_GROUND_TARGETED
 from kinetix.sim.config import (
     MAX_FIGHTERS,
     MAX_PILLARS,
@@ -73,10 +73,10 @@ class RLParams(NamedTuple):
 
 
 class PolicyLogits(NamedTuple):
-    """Unmasked factorized policy head logits."""
+    """Unmasked policy head logits, with aim conditioned on the selected verb."""
 
     move: jnp.ndarray  # float32[..., 9]
-    aim: jnp.ndarray  # float32[..., 64]
+    aim: jnp.ndarray  # float32[..., 33]
     verb: jnp.ndarray  # float32[..., 16]
     range_tier: jnp.ndarray  # float32[..., 4]
 
@@ -85,6 +85,7 @@ class ActorOutput(NamedTuple):
     """Outputs of EntityAttentionActor including zero-cost KXR1 attention telemetry."""
 
     logits: PolicyLogits
+    policy_h: jnp.ndarray
     carry: jnp.ndarray  # float32[..., gru_hidden]
     top4_entity_ids: jnp.ndarray  # uint8[..., 4]
     top4_attention_weights: jnp.ndarray  # float32[..., 4]
@@ -383,6 +384,8 @@ class EntityAttentionActor(nn.Module):
             kernel_init=_ortho(0.01),
             name="head_move",
         )
+        self.verb_embed = nn.Embed(NUM_VERBS, 16, dtype=jnp.float32, param_dtype=jnp.float32)
+        self.aim_mlp = nn.Dense(cfg.d_model // 2, dtype=jnp.float32, param_dtype=jnp.float32)
         self.head_aim = nn.Dense(
             NUM_AIM,
             dtype=jnp.float32,
@@ -395,6 +398,7 @@ class EntityAttentionActor(nn.Module):
             dtype=jnp.float32,
             param_dtype=jnp.float32,
             kernel_init=_ortho(0.01),
+            bias_init=lambda k, s, d: jnp.zeros(s, dtype=d).at[0].set(1.5),
             name="head_verb",
         )
         self.head_range_tier = nn.Dense(
@@ -467,12 +471,16 @@ class EntityAttentionActor(nn.Module):
         self_ctx = self.self_readout_ln(query[..., 0, :] + self_tok[..., 0, :])
         return self_ctx, top4_entity_ids, top4_attention_weights
 
-    def _policy_heads(self, gru_out: jnp.ndarray) -> PolicyLogits:
-        # Factorized Policy Heads (strictly FP32)
-        policy_h = nn.silu(self.policy_trunk(gru_out))
+    def aim_for_verb(self, policy_h: jnp.ndarray, verb: jnp.ndarray) -> jnp.ndarray:
+        aim_h = nn.silu(self.aim_mlp(jnp.concatenate([policy_h, self.verb_embed(verb)], axis=-1)))
+        return self.head_aim(aim_h)
+
+    def _policy_heads(self, policy_h: jnp.ndarray, action_verb: jnp.ndarray | None) -> PolicyLogits:
+        if action_verb is None:
+            action_verb = jnp.zeros(policy_h.shape[:-1], dtype=jnp.int32)
         return PolicyLogits(
             move=self.head_move(policy_h),
-            aim=self.head_aim(policy_h),
+            aim=self.aim_for_verb(policy_h, action_verb),
             verb=self.head_verb(policy_h),
             range_tier=self.head_range_tier(policy_h),
         )
@@ -482,6 +490,7 @@ class EntityAttentionActor(nn.Module):
         obs: ActorObservation,
         carry: jnp.ndarray,
         reset_mask: jnp.ndarray,
+        action_verb: jnp.ndarray | None = None,
     ) -> ActorOutput:
         """Forward pass for one tick over arbitrary leading batch dimensions (*B,).
 
@@ -492,9 +501,11 @@ class EntityAttentionActor(nn.Module):
         """
         self_ctx, top4_entity_ids, top4_attention_weights = self._encode(obs)
         new_carry = self.actor_gru(carry, self_ctx, reset_mask)
-        logits = self._policy_heads(new_carry)
+        policy_h = nn.silu(self.policy_trunk(new_carry))
+        logits = self._policy_heads(policy_h, action_verb)
         return ActorOutput(
             logits=logits,
+            policy_h=policy_h,
             carry=new_carry,
             top4_entity_ids=top4_entity_ids,
             top4_attention_weights=top4_attention_weights,
@@ -505,6 +516,7 @@ class EntityAttentionActor(nn.Module):
         obs_seq: ActorObservation,
         init_carry: jnp.ndarray,
         reset_mask_seq: jnp.ndarray,
+        action_verb: jnp.ndarray | None = None,
     ) -> ActorOutput:
         """Encode full (T, *B) sequence, hoist GRU input proj + heads, and scan only recurrent GEMM."""
         self_ctx_seq, top4_ids_seq, top4_w_seq = self._encode(obs_seq)
@@ -523,9 +535,11 @@ class EntityAttentionActor(nn.Module):
             init_carry.astype(jnp.float32),
             (gi_seq, reset_mask_seq),
         )
-        logits_seq = self._policy_heads(carry_seq)
+        policy_h = nn.silu(self.policy_trunk(carry_seq))
+        logits_seq = self._policy_heads(policy_h, action_verb)
         return ActorOutput(
             logits=logits_seq,
+            policy_h=policy_h,
             carry=carry_seq,
             top4_entity_ids=top4_ids_seq,
             top4_attention_weights=top4_w_seq,
@@ -737,7 +751,7 @@ def evaluate_actions(
     mask: ActionMask,
     action: Action,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Evaluate factorized log-prob and entropy with conditional range_tier gating."""
+    """Evaluate log-prob and entropy while gating unused aim and range dimensions."""
     move_lp, move_ent = _head_log_prob_and_entropy(logits.move, mask.move, action.move)
     aim_lp, aim_ent = _head_log_prob_and_entropy(logits.aim, mask.aim, action.aim)
     verb_lp, verb_ent = _head_log_prob_and_entropy(logits.verb, mask.verb, action.verb)
@@ -746,6 +760,9 @@ def evaluate_actions(
     # Gate range_tier log-prob to 0.0 whenever sampled verb is NOT ground-targeted
     safe_verb = jnp.clip(action.verb.astype(jnp.int32), 0, NUM_VERBS - 1)
     is_ground = VERB_IS_GROUND_TARGETED[safe_verb]
+    is_aimed = VERB_IS_AIMED[safe_verb] & ~(is_ground & (action.range_tier == 0))
+    aim_lp = jnp.where(is_aimed, aim_lp, jnp.float32(0.0))
+    aim_ent = jnp.where(is_aimed, aim_ent, jnp.float32(0.0))
     rt_lp = jnp.where(is_ground, rt_lp, jnp.float32(0.0))
 
     # Weight range_tier entropy by analytical probability of selecting a ground-targeted verb
@@ -761,22 +778,38 @@ def sample_action(
     rng_key: jnp.ndarray,
     logits: PolicyLogits,
     mask: ActionMask,
+    *,
+    actor: EntityAttentionActor | None = None,
+    params: Any = None,
+    policy_h: jnp.ndarray | None = None,
+    temperature: float = 1.0,
 ) -> tuple[Action, jnp.ndarray, jnp.ndarray]:
-    """Sample a factorized action from masked logits and return (action, log_prob, entropy)."""
+    """Sample masked heads, optionally conditioning aim on the sampled verb."""
     k_move, k_aim, k_verb, k_rt = jax.random.split(rng_key, 4)
+    temperature_scale = jnp.where(jnp.asarray(temperature) > 0.0, temperature, 1.0)
 
-    move = jax.random.categorical(k_move, mask_logits(logits.move, mask.move), axis=-1).astype(jnp.int32)
-    aim = jax.random.categorical(k_aim, mask_logits(logits.aim, mask.aim), axis=-1).astype(jnp.int32)
-    verb = jax.random.categorical(k_verb, mask_logits(logits.verb, mask.verb), axis=-1).astype(jnp.int32)
-    raw_rt = jax.random.categorical(
-        k_rt, mask_logits(logits.range_tier, mask.range_tier), axis=-1
-    ).astype(jnp.int32)
+    def select(key, values, allowed):
+        scaled = values / temperature_scale
+        masked = mask_logits(scaled, allowed)
+        return jnp.where(
+            jnp.asarray(temperature) <= 0.0,
+            jnp.argmax(mask_logits(values, allowed), axis=-1),
+            jax.random.categorical(key, masked, axis=-1),
+        ).astype(jnp.int32)
+
+    move = select(k_move, logits.move, mask.move)
+    verb = select(k_verb, logits.verb, mask.verb)
+    raw_rt = select(k_rt, logits.range_tier, mask.range_tier)
 
     is_ground = VERB_IS_GROUND_TARGETED[jnp.clip(verb, 0, NUM_VERBS - 1)]
     range_tier = jnp.where(is_ground, raw_rt, jnp.int32(0))
 
+    if actor is not None:
+        logits = logits._replace(aim=actor.apply(params, policy_h, verb, method=EntityAttentionActor.aim_for_verb))
+    aim = select(k_aim, logits.aim, mask.aim)
     action = Action(move=move, aim=aim, verb=verb, range_tier=range_tier)
-    log_prob, entropy = evaluate_actions(logits, mask, action)
+    scoring_logits = jax.tree.map(lambda x: x / temperature_scale, logits)
+    log_prob, entropy = evaluate_actions(scoring_logits, mask, action)
     return action, log_prob, entropy
 
 
@@ -792,10 +825,10 @@ def init_critic_carry(batch_shape: tuple[int, ...], config: NetworkConfig = Netw
 
 def _dummy_actor_obs() -> ActorObservation:
     return ActorObservation(
-        self_features=jnp.zeros((MAX_FIGHTERS, 48), dtype=jnp.float32),
-        fighter_tokens=jnp.zeros((MAX_FIGHTERS, MAX_FIGHTERS, 24), dtype=jnp.float32),
+        self_features=jnp.zeros((MAX_FIGHTERS, 63), dtype=jnp.float32),
+        fighter_tokens=jnp.zeros((MAX_FIGHTERS, MAX_FIGHTERS, 30), dtype=jnp.float32),
         fighter_mask=jnp.ones((MAX_FIGHTERS, MAX_FIGHTERS), dtype=jnp.bool_),
-        projectile_tokens=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES, 14), dtype=jnp.float32),
+        projectile_tokens=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES, 19), dtype=jnp.float32),
         projectile_mask=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES), dtype=jnp.bool_),
         zone_tokens=jnp.zeros((MAX_FIGHTERS, MAX_ZONES, 14), dtype=jnp.float32),
         zone_mask=jnp.zeros((MAX_FIGHTERS, MAX_ZONES), dtype=jnp.bool_),
@@ -809,13 +842,13 @@ def _dummy_critic_state() -> CriticState:
     return CriticState(
         fighter_tokens=jnp.zeros((MAX_FIGHTERS, 32), dtype=jnp.float32),
         fighter_mask=jnp.ones((MAX_FIGHTERS,), dtype=jnp.bool_),
-        projectile_tokens=jnp.zeros((MAX_PROJECTILES, 14), dtype=jnp.float32),
+        projectile_tokens=jnp.zeros((MAX_PROJECTILES, 19), dtype=jnp.float32),
         projectile_mask=jnp.zeros((MAX_PROJECTILES,), dtype=jnp.bool_),
         zone_tokens=jnp.zeros((MAX_ZONES, 14), dtype=jnp.float32),
         zone_mask=jnp.zeros((MAX_ZONES,), dtype=jnp.bool_),
         pillar_tokens=jnp.zeros((MAX_PILLARS, 10), dtype=jnp.float32),
         pillar_mask=jnp.zeros((MAX_PILLARS,), dtype=jnp.bool_),
-        global_features=jnp.zeros((16,), dtype=jnp.float32),
+        global_features=jnp.zeros((17,), dtype=jnp.float32),
     )
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import jax.numpy as jnp
 
 from kinetix.sim.abilities import (
@@ -10,14 +12,20 @@ from kinetix.sim.abilities import (
     VERB_IS_GROUND_TARGETED,
     VERB_REQUIRED_ELEM,
 )
+from kinetix.sim.arena import OCT_NORMALS, PLINTH_XY
 from kinetix.sim.config import (
     MAX_ENERGY,
     MAX_FIGHTERS,
     MAX_TICKS,
     NUM_AIM,
+    POLAR_AIM_CENTER_BIN,
     NUM_MOVE,
     NUM_RANGE_TIERS,
     NUM_VERBS,
+    PROJ_FLAG_FIRESTORM,
+    PROJ_FLAG_GUARD_CRACKER,
+    PROJ_FLAG_PIERCING,
+    PROJ_FLAG_REFLECTED,
     R_ARENA,
     SHRINE_POS,
     VERB_GUARD_OR_CANCEL,
@@ -29,7 +37,41 @@ from kinetix.sim.types import (
     ActorObservation,
     CriticState,
     EnvState,
+    FighterState,
+    ProjectileState,
 )
+
+
+def compute_reference_bearing(fighters: FighterState) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Return the nearest enemy or ghost bearing, preferring visible enemies."""
+    f = fighters
+    enemy = (f.team[:, None] != f.team[None, :]) & (f.active & f.alive)[None, :]
+    effective_pos = jnp.where(f.los_mask[:, :, None], f.pos[None, :, :], f.last_seen_pos)
+    delta = effective_pos[:, :, :2] - f.pos[:, None, :2]
+    d2 = jnp.sum(delta * delta, axis=-1)
+    nearest = jnp.argmin(jnp.where(enemy, d2 + jnp.where(f.los_mask, 0.0, 1e3), jnp.inf), axis=-1)
+    rows = jnp.arange(MAX_FIGHTERS)
+    has_target = jnp.any(enemy, axis=-1)
+    direction = delta[rows, nearest]
+    valid_bearing = has_target & (d2[rows, nearest] > 1e-8)
+    safe_direction = jnp.where(valid_bearing[:, None], direction, jnp.array([1.0, 0.0], dtype=jnp.float32))
+    ref_ang = jnp.where(
+        valid_bearing, jnp.arctan2(safe_direction[:, 1], safe_direction[:, 0]),
+        jnp.mod(f.aim, 2.0 * math.pi),
+    ).astype(jnp.float32)
+    ref_dir = jnp.stack([jnp.cos(ref_ang), jnp.sin(ref_ang)], axis=-1)
+    return ref_ang, has_target, ref_dir
+
+
+def _projectile_extra_features(projectiles: ProjectileState) -> jnp.ndarray:
+    flags = (projectiles.flags[:, None] & jnp.array(
+        [PROJ_FLAG_PIERCING, PROJ_FLAG_GUARD_CRACKER, PROJ_FLAG_FIRESTORM, PROJ_FLAG_REFLECTED],
+        dtype=jnp.uint8,
+    )) != 0
+    return jnp.concatenate([
+        jnp.clip(projectiles.ttl.astype(jnp.float32) / 20.0, 0.0, 1.0)[:, None],
+        flags.astype(jnp.float32),
+    ], axis=-1)
 
 
 def get_action_mask(state: EnvState) -> ActionMask:
@@ -50,7 +92,7 @@ def get_action_mask(state: EnvState) -> ActionMask:
     aim_mask = jnp.where(
         can_turn[:, None],
         jnp.ones((MAX_FIGHTERS, NUM_AIM), dtype=jnp.bool_),
-        jnp.eye(1, NUM_AIM, dtype=jnp.bool_),
+        (jnp.arange(NUM_AIM) == POLAR_AIM_CENTER_BIN)[None, :],
     )
 
     # Verb availability
@@ -102,11 +144,18 @@ def build_actor_observation(state: EnvState, config: EnvConfig) -> ActorObservat
     f = state.fighters
     inv_r = 1.0 / R_ARENA
 
-    # Self features: float32[4, 48]
+    ref_ang, _, _ = compute_reference_bearing(f)
+    plinth_delta = PLINTH_XY[None, :, :] - f.pos[:, None, :2]
+    plinth_dist = jnp.sqrt(jnp.sum(plinth_delta * plinth_delta, axis=-1) + 1e-8)
+    nearest_plinth = jnp.argmin(plinth_dist, axis=-1)
+    wall_clearances = (config.arena_radius * math.cos(math.pi / 8.0) - f.pos[:, :2] @ OCT_NORMALS.T) * inv_r
+
+    # Self features: float32[4, 63]
     # pos(3), vel(3), cos/sin aim(2), hp_frac(1), max_hp/150(1), power_scale(1), energy/100(1),
     # element_mask(4), cooldowns(16), cast_ability/15(1), cast_progress(1), recovery/10(1),
     # guard/8(1), dash/6(1), iframe/4(1), empowered/100(1), ignited/100(1), wet/100(1),
     # chilled/100(1), stunned/40(1), armored/40(1), active(1), alive(1), team(1), balance_mode(1)
+    # reference bearing(2), wall clearances(8), nearest plinth(3), plinth height(1), arena radius(1)
     cast_prog = jnp.where(
         f.cast_startup > 0, f.cast_timer.astype(jnp.float32) / jnp.maximum(f.cast_startup, 1), 0.0
     )
@@ -141,8 +190,15 @@ def build_actor_observation(state: EnvState, config: EnvConfig) -> ActorObservat
         ],
         axis=-1,
     )  # (4, 48)
+    self_features = jnp.concatenate([
+        self_features, jnp.cos(ref_ang)[:, None], jnp.sin(ref_ang)[:, None], wall_clearances,
+        plinth_delta[jnp.arange(MAX_FIGHTERS), nearest_plinth] * inv_r,
+        jnp.min(plinth_dist, axis=-1)[:, None] * inv_r,
+        jnp.full((MAX_FIGHTERS, 1), config.plinth_height / 1.2),
+        jnp.full((MAX_FIGHTERS, 1), config.arena_radius * inv_r),
+    ], axis=-1)
 
-    # Fighter tokens per observer i -> target j: float32[4, 4, 24]
+    # Fighter tokens per observer i -> target j: float32[4, 4, 30]
     same_team = f.team[:, None] == f.team[None, :]  # (4, 4)
     is_visible = same_team | f.los_mask  # Allies always visible; enemies gated by LoS
     eff_pos = jnp.where(is_visible[:, :, None], f.pos[None, :, :], f.last_seen_pos)  # (4, 4, 3)
@@ -185,9 +241,18 @@ def build_actor_observation(state: EnvState, config: EnvConfig) -> ActorObservat
         ],
         axis=-1,
     )  # (4, 4, 24)
+    fighter_extra = jnp.stack([
+        f.recovery_ticks.astype(jnp.float32) / 10.0,
+        f.dash_ticks.astype(jnp.float32) / 6.0,
+        f.iframe_ticks.astype(jnp.float32) / 4.0,
+        f.armored_ticks.astype(jnp.float32) / 40.0,
+        f.chilled_ticks.astype(jnp.float32) / 100.0,
+        f.power_scale,
+    ], axis=-1)
+    fighter_tokens = jnp.concatenate([fighter_tokens, jnp.where(is_visible[:, :, None], fighter_extra[None, :, :], 0.0)], axis=-1)
     fighter_mask = jnp.broadcast_to((f.active & f.alive)[None, :], (4, 4))
 
-    # Projectile tokens: float32[4, 32, 14]
+    # Projectile tokens: float32[4, 32, 19]
     p = state.projectiles
     p_rel = (p.pos[None, :, :] - f.pos[:, None, :]) * inv_r  # (4, 32, 3)
     p_vel = jnp.broadcast_to(p.vel[None, :, :] / 30.0, (4, 32, 3))  # (4, 32, 3)
@@ -197,8 +262,8 @@ def build_actor_observation(state: EnvState, config: EnvConfig) -> ActorObservat
     p_rad = jnp.broadcast_to((p.radius / 2.0)[None, :, None], (4, 32, 1))
     p_dmg = jnp.broadcast_to((p.damage / 30.0)[None, :, None], (4, 32, 1))
     projectile_tokens = jnp.concatenate(
-        [p_rel, p_vel, p_friendly[:, :, None], p_elem_b, p_rad, p_dmg], axis=-1
-    )  # (4, 32, 14)
+        [p_rel, p_vel, p_friendly[:, :, None], p_elem_b, p_rad, p_dmg, jnp.broadcast_to(_projectile_extra_features(p)[None, :, :], (4, 32, 5))], axis=-1
+    )  # (4, 32, 19)
     projectile_mask = jnp.broadcast_to(p.active[None, :], (4, 32))
 
     # Zone tokens: float32[4, 16, 14]
@@ -264,7 +329,7 @@ def build_actor_observation(state: EnvState, config: EnvConfig) -> ActorObservat
     )
 
 
-def build_critic_state(state: EnvState, config: EnvConfig) -> CriticState:
+def build_critic_state(state: EnvState, config: EnvConfig, learner_team: jnp.ndarray = jnp.int8(0)) -> CriticState:
     """Build unmasked privileged global state for the asymmetric CTDE critic."""
     f = state.fighters
     p = state.projectiles
@@ -317,9 +382,10 @@ def build_critic_state(state: EnvState, config: EnvConfig) -> CriticState:
             p_elem_oh,  # 5
             (p.radius / 2.0)[:, None],  # 1
             (p.damage / 30.0)[:, None],  # 1
+            _projectile_extra_features(p),
         ],
         axis=-1,
-    )  # (32, 14)
+    )  # (32, 19)
 
     z_kind_oh = jnp.eye(8, dtype=jnp.float32)[jnp.clip(z.kind.astype(jnp.int32) - 1, 0, 7)]
     zone_tokens = jnp.concatenate(
@@ -369,9 +435,10 @@ def build_critic_state(state: EnvState, config: EnvConfig) -> CriticState:
             jnp.sum(p.active).astype(jnp.float32) / 32.0,
             jnp.sum(z.active).astype(jnp.float32) / 16.0,
             jnp.sum(pl.active & (~pl.is_static)).astype(jnp.float32) / 12.0,
+            jnp.asarray(learner_team, dtype=jnp.float32),
         ],
         dtype=jnp.float32,
-    )  # (16,)
+    )  # (17,)
 
     return CriticState(
         fighter_tokens=fighter_tokens,

@@ -38,10 +38,11 @@ class PPOConfig:
 
     num_envs: int = 16
     rollout_len: int = 64
+    action_repeat: int = 2
     num_minibatches: int = 4
     num_epochs: int = 4
-    gamma: float = 0.99
-    gae_lambda: float = 0.95
+    gamma: float = 0.995
+    gae_lambda: float = 0.97
     clip_eps: float = 0.2
     vf_clip_eps: float = 0.2
     vf_coef: float = 0.5
@@ -97,8 +98,8 @@ def compute_gae(
     values: jnp.ndarray,
     dones: jnp.ndarray,
     last_values: jnp.ndarray,
-    gamma: float = 0.99,
-    gae_lambda: float = 0.95,
+    gamma: float = 0.995,
+    gae_lambda: float = 0.97,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Compute Generalized Advantage Estimation strictly in float32.
 
@@ -251,6 +252,7 @@ def _ppo_minibatch_loss(
         packed_obs,
         packed_init_a_carry,
         prev_done_seq,
+        action_verb=packed_act.verb,
         method=EntityAttentionActor.forward_sequence,
     )
     new_log_probs, entropies = evaluate_actions(a_out.logits, packed_amask, packed_act)
@@ -284,7 +286,12 @@ def _ppo_minibatch_loss(
     )
     vf_unclipped = (new_values - mb_team_returns) ** 2
     vf_clipped = (v_clipped - mb_team_returns) ** 2
-    value_loss = jnp.float32(0.5) * jnp.mean(jnp.maximum(vf_unclipped, vf_clipped))
+    vf_max = jnp.maximum(vf_unclipped, vf_clipped)
+    if ppo_config.train_both_teams:
+        value_loss = jnp.float32(0.5) * jnp.mean(vf_max)
+    else:
+        vf_mask = jax.nn.one_hot(jnp.clip(mb_transitions.learner_team, 0, 1), 2, dtype=jnp.float32)
+        value_loss = 0.5 * jnp.sum(vf_max * vf_mask) / jnp.maximum(jnp.sum(vf_mask), 1.0)
 
     total_loss = (
         policy_loss
@@ -429,6 +436,7 @@ def make_ppo_train_step(
     tx: optax.GradientTransformation,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ):
     """Build a single-device @jax.jit PPO train step taking (train_state, rollout_carry, opponent_params)."""
@@ -446,10 +454,12 @@ def make_ppo_train_step(
             train_state.params,
             opponent_params,
             rollout_len=ppo_config.rollout_len,
+            action_repeat=ppo_config.action_repeat,
             net_config=net_config,
             env_config=env_config,
             active_mask=active_mask,
             fixed_element_masks=fixed_element_masks,
+            loadout_probs=loadout_probs,
             use_team_symmetry=ppo_config.use_team_symmetry,
             train_both_teams=ppo_config.train_both_teams,
             opponent_policy_fn=opponent_policy_fn,
@@ -498,6 +508,7 @@ def make_sharded_train_step(
     tx: optax.GradientTransformation,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     opponent_policy_fn: OpponentPolicyFn | None = None,
 ):
     """Build a JIT-compiled jax.shard_map PPO step with pmean gradient/metric sync across ('devices',).
@@ -523,10 +534,12 @@ def make_sharded_train_step(
             train_state.params,
             opponent_params,
             rollout_len=ppo_config.rollout_len,
+            action_repeat=ppo_config.action_repeat,
             net_config=net_config,
             env_config=env_config,
             active_mask=active_mask,
             fixed_element_masks=fixed_element_masks,
+            loadout_probs=loadout_probs,
             use_team_symmetry=ppo_config.use_team_symmetry,
             train_both_teams=ppo_config.train_both_teams,
             opponent_policy_fn=opponent_policy_fn,

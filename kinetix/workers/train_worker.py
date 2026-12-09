@@ -34,8 +34,8 @@ from kinetix.rl.ppo import (
     replicate_pytree,
     shard_rollout_carry,
 )
-from kinetix.rl.rollout import RolloutCarry, dummy_bot_action, init_rollout_carry
-from kinetix.sim.config import EnvConfig, default_config
+from kinetix.rl.rollout import RolloutCarry, dummy_bot_action, sparring_bot_action, init_rollout_carry
+from kinetix.sim.config import EnvConfig, curriculum_env_config
 from kinetix.workers.hf_sync import LeagueRegistryClient
 
 VALID_MODES = ("specialist", "joint", "exploiter", "eval", "smoke")
@@ -64,6 +64,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         prog="python -m kinetix.workers.train_worker",
         description="Stateless Kinetix RL Arena training/evaluation worker.",
     )
+    parser.add_argument("--curriculum-stage", choices=("stage0", "stage1", "stage2"), default="stage2")
+    parser.add_argument("--sparring-bot", choices=("dummy", "sparring"), default="sparring")
+    parser.add_argument("--loadout-subset", choices=("all", "single", "single_dual"), default="all")
+    parser.add_argument("--eval-greedy", action="store_true")
+    parser.add_argument("--inverse-winrate-alpha", type=float, default=0.3)
     parser.add_argument(
         "--mode",
         choices=VALID_MODES,
@@ -142,19 +147,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--bc-warmstart-steps",
         type=int,
         default=0,
-        help="Optional behavioral cloning warm-start steps against dummy_bot_action on fresh runs.",
+        help="Optional behavioral cloning warm-start steps against the selected scripted opponent on fresh runs.",
     )
     parser.add_argument(
         "--dummy-ppo-steps",
         type=int,
         default=0,
-        help="Optional PPO bootstrap updates against dummy_bot_action on fresh runs before league self-play.",
+        help="Optional PPO bootstrap updates against the selected scripted opponent on fresh runs before league self-play.",
     )
     parser.add_argument(
         "--dummy-mix-interval",
         type=int,
         default=0,
-        help="Run 1 PPO update against dummy_bot_action every N league updates to prevent self-play forgetting (0 disables).",
+        help="Run 1 PPO update against the selected scripted opponent every N league updates to prevent self-play forgetting (0 disables).",
     )
     parser.add_argument(
         "--ent-coef",
@@ -222,8 +227,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--eval-max-ticks",
         type=int,
-        default=1200,
-        help="Maximum match ticks in eval mode.",
+        default=None,
+        help="Maximum match ticks in eval mode (defaults to the curriculum stage limit).",
     )
     parser.add_argument(
         "--seed",
@@ -241,6 +246,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return build_arg_parser().parse_args(argv)
+
+
+def _resolve_eval_max_ticks(args: argparse.Namespace, env_config: EnvConfig) -> int:
+    return int(env_config.max_ticks) if args.eval_max_ticks is None else args.eval_max_ticks
 
 
 def compute_deadline(
@@ -312,6 +321,7 @@ def _init_sharded_carry(
     env_config: EnvConfig,
     mesh: Any,
     use_team_symmetry: bool = True,
+    loadout_probs: jnp.ndarray | None = None,
 ) -> RolloutCarry:
     keys = jax.random.split(rng_key, num_devices)
     carries = [
@@ -321,6 +331,7 @@ def _init_sharded_carry(
             net_config=net_config,
             env_config=env_config,
             use_team_symmetry=use_team_symmetry,
+            loadout_probs=loadout_probs,
         )
         for d in range(num_devices)
     ]
@@ -345,13 +356,13 @@ def _resolve_runtime_hyperparams(
     """Resolve (envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks)."""
     be = jax.default_backend() if backend is None else backend
     if is_smoke:
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 1, 2
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 32, 1, 2
     elif be == "tpu":
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 512, 32, 2, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 512, 64, 2, 4
     elif be == "gpu":
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 256, 32, 2, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 256, 64, 2, 4
     else:
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 4, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 32, 4, 4
 
     env_envs = os.environ.get("KINETIX_ENVS_PER_DEVICE", "").strip()
     if env_envs:
@@ -668,7 +679,7 @@ def _run_smoke(
     total_envs = envs_per_dev * num_devices
     steps = max(2, args.max_steps) if args.max_steps is not None else 2
 
-    env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
+    env_config = curriculum_env_config(args.curriculum_stage, balance_mode=_resolve_balance_mode(args.balance_mode))
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     planned_updates = 0
     if args.max_steps is not None:
@@ -691,12 +702,16 @@ def _run_smoke(
         lr_decay_steps=lr_decay_steps,
         lr_end_factor=args.lr_end_factor,
     )
-    league_cfg = LeagueConfig(pool_size=pool_size, mode="joint", num_blocks=active_blocks)
+    league_cfg = LeagueConfig(pool_size=pool_size, mode="joint", num_blocks=active_blocks, inverse_winrate_alpha=args.inverse_winrate_alpha, loadout_subset=args.loadout_subset)
 
     rng = jax.random.PRNGKey(args.seed)
     rng, init_key, carry_key = jax.random.split(rng, 3)
     train_state, tx = create_train_state(init_key, net_config=net_config, ppo_config=ppo_config)
     sharded_state = replicate_pytree(train_state, mesh)
+    initial_loadout_probs = compute_loadout_sampling_probs(
+        mode=league_cfg.mode, specialist_mask=league_cfg.specialist_mask,
+        loadout_subset=league_cfg.loadout_subset,
+    )
     sharded_carry = _init_sharded_carry(
         carry_key,
         num_devices,
@@ -705,6 +720,7 @@ def _run_smoke(
         env_config,
         mesh,
         use_team_symmetry=ppo_config.use_team_symmetry,
+        loadout_probs=initial_loadout_probs,
     )
 
     pool = init_league_pool(train_state.params.actor, pool_size=pool_size)
@@ -722,7 +738,7 @@ def _run_smoke(
 
     block_indices, self_play_mask = allocate_opponent_blocks(pool, league_cfg, np_rng)
     block_opp_params = gather_block_opponent_params(pool.actor_params, block_indices)
-    loadout_probs = compute_loadout_sampling_probs(mode=league_cfg.mode)
+    loadout_probs = compute_loadout_sampling_probs(mode=league_cfg.mode, loadout_subset=league_cfg.loadout_subset)
     sharded_block_opp = replicate_pytree(block_opp_params, mesh)
     sharded_sp_mask = replicate_pytree(jnp.asarray(self_play_mask, dtype=jnp.bool_), mesh)
     sharded_loadout_probs = replicate_pytree(loadout_probs, mesh)
@@ -856,7 +872,7 @@ def _run_league_train(
     _validate_league_shapes(envs_per_dev, pool_size, active_blocks, num_minibatches)
 
     total_envs = envs_per_dev * num_devices
-    env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
+    env_config = curriculum_env_config(args.curriculum_stage, balance_mode=_resolve_balance_mode(args.balance_mode))
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
     planned_updates = 0
     if args.max_steps is not None:
@@ -884,6 +900,8 @@ def _run_league_train(
         mode=args.mode,
         specialist_mask=args.specialist_mask,
         num_blocks=active_blocks,
+        inverse_winrate_alpha=args.inverse_winrate_alpha,
+        loadout_subset=args.loadout_subset,
     )
 
     rng = jax.random.PRNGKey(args.seed)
@@ -906,6 +924,7 @@ def _run_league_train(
             mode=league_cfg.mode,
             specialist_mask=league_cfg.specialist_mask,
             alpha=league_cfg.inverse_winrate_alpha,
+            loadout_subset=league_cfg.loadout_subset,
         )
         bc_actor, bc_metrics = bc_warmstart_actor(
             train_state.params.actor,
@@ -914,12 +933,17 @@ def _run_league_train(
             env_config=env_config,
             loadout_probs=bc_loadout_probs,
             num_steps=args.bc_warmstart_steps,
+            bot_fn=_selected_sparring_bot(args),
         )
         train_state = train_state._replace(
             params=train_state.params._replace(actor=bc_actor)
         )
         _emit_json("bc_warmstart", steps=args.bc_warmstart_steps, **bc_metrics)
     sharded_state = replicate_pytree(train_state, mesh)
+    initial_loadout_probs = compute_loadout_sampling_probs(
+        mode=league_cfg.mode, specialist_mask=league_cfg.specialist_mask,
+        loadout_subset=league_cfg.loadout_subset,
+    )
     sharded_carry = _init_sharded_carry(
         carry_key,
         num_devices,
@@ -928,6 +952,7 @@ def _run_league_train(
         env_config,
         mesh,
         use_team_symmetry=ppo_config.use_team_symmetry,
+        loadout_probs=initial_loadout_probs,
     )
 
     dummy_step_fn: Any = None
@@ -948,7 +973,8 @@ def _run_league_train(
             env_config=env_config,
             tx=tx,
             fixed_element_masks=dummy_fixed_masks,
-            opponent_policy_fn=dummy_bot_action,
+            opponent_policy_fn=_selected_sparring_bot(args),
+            loadout_probs=initial_loadout_probs,
         )
         rng, dummy_carry_key = jax.random.split(rng)
         dummy_carry = _init_sharded_carry(
@@ -959,6 +985,7 @@ def _run_league_train(
             env_config,
             mesh,
             use_team_symmetry=ppo_config.use_team_symmetry,
+            loadout_probs=initial_loadout_probs,
         )
         dummy_opp_placeholder = replicate_pytree(train_state.params.actor, mesh)
 
@@ -1061,6 +1088,7 @@ def _run_league_train(
             mode=league_cfg.mode,
             specialist_mask=league_cfg.specialist_mask,
             alpha=league_cfg.inverse_winrate_alpha,
+            loadout_subset=league_cfg.loadout_subset,
         )
         loadout_probs_np = np.asarray(loadout_probs, dtype=np.float32)
         if (
@@ -1231,7 +1259,8 @@ def _run_league_train(
 
     host_state = jax.device_get(sharded_state)
     final_step = int(host_state.step)
-    if best_params is not None and args.run_final_eval:
+    will_run_final_eval = args.run_final_eval or (registry is not None and (args.register_as_anchor or args.mode == "joint"))
+    if best_params is not None and will_run_final_eval:
         final_check = _run_inline_league_eval(
             args,
             host_state.params.actor,
@@ -1327,7 +1356,8 @@ def _run_league_train(
         and all(math.isfinite(val) for val in losses.values())
     )
 
-    if args.run_final_eval:
+    eval_payload = None
+    if will_run_final_eval:
         eval_filename = (
             "specialist_eval.json" if args.mode == "specialist" else "joint_eval.json"
         )
@@ -1370,9 +1400,9 @@ def _run_league_train(
                 "step": final_step,
                 "win_rate": round(win_rate, 4),
                 "remote_prefix": remote_prefix,
-                "is_anchor": bool(args.register_as_anchor or (args.mode == "joint")),
+                "is_anchor": _qualifies_as_anchor(eval_payload),
             },
-            is_anchor=bool(args.register_as_anchor or (args.mode == "joint")),
+            is_anchor=_qualifies_as_anchor(eval_payload),
             is_exploiter=(args.mode == "exploiter"),
         )
 
@@ -1391,6 +1421,14 @@ def _run_league_train(
         snapshot_id=snap_id,
     )
     return 0 if zero_nan_ok else 1
+
+
+def _selected_sparring_bot(args: argparse.Namespace):
+    return sparring_bot_action if args.sparring_bot == "sparring" else dummy_bot_action
+
+
+def _qualifies_as_anchor(report: dict[str, Any] | None) -> bool:
+    return report is not None and float(report.get("vs_sparring_bot", 0.0)) >= 0.75
 
 
 def _load_specialist_anchors_from_registry(
@@ -1440,15 +1478,29 @@ def _run_inline_league_eval(
     if args.mode == "specialist":
         report = evaluate_specialist_vs_dummy(
             actor_params,
-            dummy_bot_action,
+            _selected_sparring_bot(args),
             specialist_mask=args.specialist_mask,
             net_config=net_config,
             env_config=env_config,
             matches_per_opponent=16,
-            max_ticks=args.eval_max_ticks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
         )
+        if args.sparring_bot == "sparring":
+            report["vs_sparring_bot"] = report["win_rate"]
+        else:
+            report["vs_sparring_bot"] = evaluate_specialist_vs_dummy(
+                actor_params, sparring_bot_action, specialist_mask=args.specialist_mask,
+                net_config=net_config, env_config=env_config, matches_per_opponent=16,
+                max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed + step_num,
+            )["win_rate"]
         report["step"] = int(step_num)
+        if args.eval_greedy:
+            report["greedy"] = evaluate_specialist_vs_dummy(
+                actor_params, _selected_sparring_bot(args), specialist_mask=args.specialist_mask,
+                net_config=net_config, env_config=env_config, matches_per_opponent=16,
+                max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed + step_num, eval_temperature=0.0,
+            )
         _emit_json("specialist_eval", **report)
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1456,7 +1508,7 @@ def _run_inline_league_eval(
         return report
 
     if args.mode == "joint":
-        anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action}
+        anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
         spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
             args, net_config, registry
         )
@@ -1467,7 +1519,7 @@ def _run_inline_league_eval(
             net_config=net_config,
             env_config=env_config,
             matches_per_anchor=8,
-            max_ticks=args.eval_max_ticks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
             anchor_masks=spec_masks,
         )
@@ -1480,6 +1532,13 @@ def _run_inline_league_eval(
             "zero_nan_ok": bool(zero_nan_ok),
             **anchor_report,
         }
+        payload["vs_sparring_bot"] = anchor_report["per_anchor_win_rate"]["sparring_bot"]
+        if args.eval_greedy:
+            payload["greedy"] = evaluate_vs_anchors(
+                actor_params, anchors, net_config=net_config, env_config=env_config,
+                matches_per_anchor=8, max_ticks=_resolve_eval_max_ticks(args, env_config),
+                seed=args.seed + step_num, anchor_masks=spec_masks, eval_temperature=0.0,
+            )
         _emit_json("joint_eval", **payload)
         if output_path is not None:
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1636,7 +1695,7 @@ def _run_eval_mode(
 
     t0 = time.monotonic()
     net_config = NetworkConfig(compute_dtype=resolve_compute_dtype())
-    env_config = default_config(balance_mode=_resolve_balance_mode(args.balance_mode))
+    env_config = curriculum_env_config(args.curriculum_stage, balance_mode=_resolve_balance_mode(args.balance_mode))
     rl_params = _load_eval_params(args, net_config, registry)
 
     eval_result = evaluate_15x15_round_robin(
@@ -1644,10 +1703,10 @@ def _run_eval_mode(
         net_config=net_config,
         env_config=env_config,
         matches_per_pair=args.eval_matches_per_pair,
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
     )
-    anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action}
+    anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
     spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
         args, net_config, registry
     )
@@ -1658,13 +1717,26 @@ def _run_eval_mode(
         net_config=net_config,
         env_config=env_config,
         matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
         anchor_masks=spec_masks,
     )
 
     eval_dict = eval_result.to_dict()
     eval_dict["anchor_eval"] = anchor_report
+    if args.eval_greedy:
+        greedy = evaluate_15x15_round_robin(
+            rl_params.actor, net_config=net_config, env_config=env_config,
+            matches_per_pair=args.eval_matches_per_pair, max_ticks=_resolve_eval_max_ticks(args, env_config),
+            seed=args.seed, eval_temperature=0.0,
+        ).to_dict()
+        greedy["anchor_eval"] = evaluate_vs_anchors(
+            rl_params.actor, anchors, net_config=net_config, env_config=env_config,
+            matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
+            max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed, anchor_masks=spec_masks,
+            eval_temperature=0.0,
+        )
+        eval_dict["greedy"] = greedy
     eval_report_path = args.work_dir / "eval_report.json"
     eval_report_path.write_text(json.dumps(eval_dict, indent=2), encoding="utf-8")
 
@@ -1723,7 +1795,7 @@ def _run_eval_mode(
         top_k=5,
         net_config=net_config,
         env_config=env_config,
-        max_ticks=args.eval_max_ticks,
+        max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
         output_dir=replays_dir,
     )

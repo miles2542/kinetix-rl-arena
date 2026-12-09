@@ -21,6 +21,7 @@ from kinetix.rl.networks import (
 )
 from kinetix.rl.ppo import PPOConfig, TrainState, _ppo_update_epochs
 from kinetix.rl.rollout import (
+    step_macro,
     RolloutBatch,
     RolloutCarry,
     Transition,
@@ -53,7 +54,8 @@ class LeagueConfig:
     mode: str = "joint"  # "specialist" | "joint" | "exploiter"
     specialist_mask: int = 1  # 1..15
     specialist_opponent_mode: str = "all_single"  # "mirror" | "all_single" | "all_15"
-    inverse_winrate_alpha: float = 1.0
+    inverse_winrate_alpha: float = 0.3
+    loadout_subset: str = "all"
     winrate_ema_decay: float = 0.9
     num_blocks: int | None = None  # Active opponent blocks K_active (defaults to pool_size)
 
@@ -334,6 +336,7 @@ def compute_loadout_sampling_probs(
     mode: str = "joint",
     specialist_mask: int = 1,
     alpha: float = 1.0,
+    loadout_subset: str = "all",
 ) -> jnp.ndarray:
     """Compute float32[15] sampling probabilities over element bitmasks 1..15."""
     if mode == "specialist":
@@ -346,13 +349,14 @@ def compute_loadout_sampling_probs(
     if mode not in ("joint", "exploiter"):
         raise ValueError(f"Unknown league mode: {mode!r}")
 
-    if loadout_winrates is None:
-        return jnp.full((_NUM_LOADOUTS,), 1.0 / _NUM_LOADOUTS, dtype=jnp.float32)
-
-    w = np.clip(np.asarray(loadout_winrates, dtype=np.float64), 0.05, 0.95)
+    w = np.full((_NUM_LOADOUTS,), 0.5) if loadout_winrates is None else np.clip(np.asarray(loadout_winrates, dtype=np.float64), 0.05, 0.95)
     if w.shape != (_NUM_LOADOUTS,):
         raise ValueError(f"loadout_winrates must have shape ({_NUM_LOADOUTS},), got {w.shape}")
     raw = np.power(1.0 - w, alpha)
+    if loadout_subset not in ("all", "single", "single_dual"):
+        raise ValueError(f"Unknown loadout subset: {loadout_subset!r}")
+    max_elements = {"all": 4, "single": 1, "single_dual": 2}[loadout_subset]
+    raw *= np.array([k.bit_count() <= max_elements for k in range(1, 16)])
     probs = raw / float(np.sum(raw))
     return jnp.asarray(probs, dtype=jnp.float32)
 
@@ -382,6 +386,7 @@ def compute_opponent_loadout_probs(
         mode=config.mode,
         specialist_mask=config.specialist_mask,
         alpha=config.inverse_winrate_alpha,
+        loadout_subset=config.loadout_subset,
     )
 
 
@@ -395,13 +400,11 @@ def sample_league_element_masks(
 ) -> jnp.ndarray:
     """Sample bool[num_envs, MAX_FIGHTERS, 4] loadout masks without shape recompilation."""
     bits = jnp.arange(4, dtype=jnp.int32)[None, None, :]
-    l_logits = jnp.log(jnp.maximum(loadout_probs.astype(jnp.float32), jnp.float32(1e-8)))
+    l_logits = jnp.where(loadout_probs > 0, jnp.log(jnp.maximum(loadout_probs, jnp.float32(1e-8))), -jnp.inf)
 
     if opponent_loadout_probs is not None and learner_team is not None:
         k_l, k_o = jax.random.split(rng_key)
-        o_logits = jnp.log(
-            jnp.maximum(opponent_loadout_probs.astype(jnp.float32), jnp.float32(1e-8))
-        )
+        o_logits = jnp.where(opponent_loadout_probs > 0, jnp.log(jnp.maximum(opponent_loadout_probs, jnp.float32(1e-8))), -jnp.inf)
         l_ints = jax.random.categorical(k_l, l_logits, shape=(num_envs, MAX_FIGHTERS)) + 1
         o_ints = jax.random.categorical(k_o, o_logits, shape=(num_envs, MAX_FIGHTERS)) + 1
         slot_teams = jnp.array([0, 0, 1, 1], dtype=jnp.int8)[None, :]
@@ -554,6 +557,7 @@ def collect_league_rollout(
     loadout_probs: jnp.ndarray,
     *,
     rollout_len: int,
+    action_repeat: int = 2,
     net_config: NetworkConfig,
     env_config: EnvConfig,
     active_mask: jnp.ndarray | None = None,
@@ -600,7 +604,10 @@ def collect_league_rollout(
         key_k: jnp.ndarray,
     ) -> tuple[Any, jnp.ndarray]:
         out_k = actor.apply(p_k, obs_k, carry_k, prev_done_k)
-        act_k, _, _ = sample_action(key_k, out_k.logits, amask_k)
+        act_k, _, _ = sample_action(
+            key_k, out_k.logits, amask_k,
+            actor=actor, params=p_k, policy_h=out_k.policy_h,
+        )
         return act_k, out_k.carry
 
     def _scan_step(
@@ -613,7 +620,7 @@ def collect_league_rollout(
         k_act, k_opp, k_rst, k_elem, k_team, k_next = jax.random.split(c.rng_key, 6)
 
         obs = jax.vmap(build_actor_observation, in_axes=(0, None))(c.env_state, env_config)
-        cstate = jax.vmap(build_critic_state, in_axes=(0, None))(c.env_state, env_config)
+        cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(c.env_state, env_config, c.learner_team)
         amask = jax.vmap(get_action_mask)(c.env_state)
 
         prev_done_s = jnp.broadcast_to(c.prev_done[:, None], (num_envs, slots_per_team))
@@ -625,7 +632,10 @@ def collect_league_rollout(
         learner_out = actor.apply(
             learner_params.actor, learner_obs, learner_a_carry, prev_done_s
         )
-        learner_act_s, learner_lp_s, _ = sample_action(k_act, learner_out.logits, learner_amask)
+        learner_act_s, learner_lp_s, _ = sample_action(
+            k_act, learner_out.logits, learner_amask,
+            actor=actor, params=learner_params.actor, policy_h=learner_out.policy_h,
+        )
 
         values, new_critic_carry = critic.apply(
             learner_params.critic, cstate, c.critic_carry, c.prev_done
@@ -681,7 +691,7 @@ def collect_league_rollout(
         is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
 
         next_state, rewards, done, _info = jax.vmap(
-            lambda s, a, cfg: step(s, a, cfg, record_events=False), in_axes=(0, 0, None)
+            lambda s, a, cfg: step_macro(s, a, cfg, action_repeat=action_repeat, record_events=False), in_axes=(0, 0, None)
         )(c.env_state, action, env_config)
 
         slot_alive = c.env_state.fighters.active & c.env_state.fighters.alive
@@ -777,7 +787,7 @@ def collect_league_rollout(
         length=rollout_len,
     )
 
-    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None))(final_carry.env_state, env_config)
+    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(final_carry.env_state, env_config, final_carry.learner_team)
     last_values, _ = critic.apply(
         learner_params.critic,
         last_cstate,
@@ -830,6 +840,7 @@ def make_sharded_league_train_step(
             self_play_mask,
             loadout_probs,
             rollout_len=ppo_config.rollout_len,
+            action_repeat=ppo_config.action_repeat,
             net_config=net_config,
             env_config=env_config,
             active_mask=active_mask,

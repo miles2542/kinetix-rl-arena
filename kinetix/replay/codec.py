@@ -206,8 +206,11 @@ def extract_tick_events(tick: int, tick_events: TickEvents) -> list[dict[str, An
 def env_state_to_tick_frame(
     state: EnvState,
     ai_telemetry: list[AITelemetryFrame] | None = None,
+    config: EnvConfig | None = None,
 ) -> TickFrame:
     """Snapshot a single JAX EnvState into a structured TickFrame."""
+    if config is None:
+        config = EnvConfig()
     f = state.fighters
     pos = np.asarray(f.pos, dtype=np.float32)
     vel = np.asarray(f.vel, dtype=np.float32)
@@ -231,7 +234,7 @@ def env_state_to_tick_frame(
     arm_t = np.asarray(f.armored_ticks, dtype=np.int32)
     los_m = np.asarray(f.los_mask, dtype=np.bool_)
     cds = np.asarray(f.cooldowns, dtype=np.int32)
-    ground_z = np.asarray(ground_height_at(f.pos[:, :2]), dtype=np.float32)
+    ground_z = np.asarray(ground_height_at(f.pos[:, :2], config.plinth_height), dtype=np.float32)
 
     fighters: list[FighterFrame] = []
     for i in range(MAX_FIGHTERS):
@@ -733,7 +736,7 @@ class ReplayRecorder:
             ]
 
         tick_idx = len(self._ticks)
-        frame = env_state_to_tick_frame(state, ai_telemetry=ai_telemetry if self.has_ai_telemetry else None)
+        frame = env_state_to_tick_frame(state, ai_telemetry=ai_telemetry if self.has_ai_telemetry else None, config=self.config)
         self._ticks.append(frame)
 
         if tick_events is not None:
@@ -775,7 +778,7 @@ class ReplayRecorder:
             "winner_team": winner,
             "win_reason": reason,
             "seed": int(self.seed),
-            "arena": arena_header_dict(),
+            "arena": arena_header_dict(self.config),
             "fighters": self._initial_fighters_meta or [],
             "events": self._events,
             "drama_metrics": drama,

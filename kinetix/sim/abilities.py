@@ -28,7 +28,7 @@ VERB_REQUIRED_ELEM = jnp.array(
 VERB_ENERGY_COST = jnp.array(
     [
         0.0,  # 0 IDLE
-        0.0,  # 1 PRIMARY (generates energy on hit)
+        4.0,  # 1 PRIMARY (generates energy on hit)
         12.0,  # 2 DASH
         8.0,  # 3 GUARD_OR_CANCEL (0 cost on feint cancel)
         15.0,  # 4 FIRE_1 Fireball
@@ -112,6 +112,8 @@ VERB_COOLDOWN_TICKS = jnp.array(
     ],
     dtype=jnp.int16,
 )
+
+VERB_IS_AIMED = jnp.array([v not in (0, 2, 12) for v in range(16)], dtype=jnp.bool_)
 
 VERB_IS_GROUND_TARGETED = jnp.array(
     [

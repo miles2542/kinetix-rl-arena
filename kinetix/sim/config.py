@@ -22,7 +22,23 @@ MAX_EVENTS_PER_TICK: int = 24
 
 # Action space dimensions
 NUM_MOVE: int = 9
-NUM_AIM: int = 64
+NUM_AIM: int = 33
+POLAR_AIM_CENTER_BIN: int = 16
+POLAR_AIM_OFFSETS_DEG: tuple[float, ...] = (
+    -180.0, -145.0, -115.0, -90.0, -70.0, -55.0, -42.0, -32.0, -25.0,
+    -20.0, -16.0, -13.0, -10.0, -7.5, -5.0, -2.5, 0.0, 2.5, 5.0,
+    7.5, 10.0, 13.0, 16.0, 20.0, 25.0, 32.0, 42.0, 55.0, 70.0,
+    90.0, 115.0, 145.0, 180.0,
+)
+POLAR_AIM_OFFSETS_RAD: jnp.ndarray = jnp.deg2rad(jnp.array(POLAR_AIM_OFFSETS_DEG, dtype=jnp.float32))
+
+
+def angle_to_polar_aim_bin(world_angle: jnp.ndarray, ref_angle: jnp.ndarray) -> jnp.ndarray:
+    """Quantize a world bearing relative to the current target bearing."""
+    delta = jnp.mod(world_angle - ref_angle + jnp.pi, 2.0 * jnp.pi) - jnp.pi
+    return jnp.argmin(jnp.abs(delta[..., None] - POLAR_AIM_OFFSETS_RAD), axis=-1).astype(jnp.int32)
+
+
 NUM_VERBS: int = 16
 NUM_RANGE_TIERS: int = 4
 RANGE_TIER_DISTANCES: tuple[float, float, float, float] = (0.0, 4.0, 7.5, 11.0)
@@ -253,9 +269,47 @@ class EnvConfig(NamedTuple):
     reward_ko_bonus: jnp.ndarray = jnp.float32(1.0)
     reward_win_bonus: jnp.ndarray = jnp.float32(2.0)
     reward_shrine_bonus: jnp.ndarray = jnp.float32(0.25)
-    reward_reaction_bonus: jnp.ndarray = jnp.float32(0.15)
+    reward_reaction_bonus: jnp.ndarray = jnp.float32(0.0)
+    reward_hp_delta_scale: jnp.ndarray = jnp.float32(1.0)
+    reward_draw_penalty: jnp.ndarray = jnp.float32(-0.5)
+    reward_blind_cast_penalty: jnp.ndarray = jnp.float32(0.0)
+    reward_hit_confirm: jnp.ndarray = jnp.float32(0.0)
+    reward_engage_shaping: jnp.ndarray = jnp.float32(0.0)
+    arena_radius: jnp.ndarray = jnp.float32(R_ARENA)
+    enable_monoliths: jnp.ndarray = jnp.bool_(True)
+    plinth_height: jnp.ndarray = jnp.float32(PLINTH_HEIGHT)
+    spawn_dist_min: jnp.ndarray = jnp.float32(0.0)
+    spawn_dist_max: jnp.ndarray = jnp.float32(0.0)
 
 
 def default_config(balance_mode: int = BALANCE_COMPETITIVE) -> EnvConfig:
     """Create a default EnvConfig with the chosen balance_mode."""
     return EnvConfig(balance_mode=jnp.int32(balance_mode))
+
+
+def curriculum_env_config(stage: str, balance_mode: int = BALANCE_COMPETITIVE) -> EnvConfig:
+    """Return shape-compatible arena and reward presets for progressive training."""
+    presets = {
+        "stage0": dict(arena_radius=11.0, enable_monoliths=False, plinth_height=0.0,
+                       shrine_activate_tick=9999, spawn_dist_min=6.0, spawn_dist_max=7.5,
+                       max_ticks=600, storm_start_tick=9999, storm_end_tick=9999,
+                       storm_start_radius=11.0, reward_blind_cast_penalty=0.003,
+                       reward_hit_confirm=0.02, reward_engage_shaping=0.01),
+        "stage1": dict(arena_radius=16.0, enable_monoliths=True, plinth_height=1.2,
+                       shrine_activate_tick=300, spawn_dist_min=10.0, spawn_dist_max=16.0,
+                       max_ticks=1200, storm_start_tick=1200, storm_end_tick=1800,
+                       reward_blind_cast_penalty=0.001, reward_hit_confirm=0.005,
+                       reward_engage_shaping=0.003),
+        "stage2": dict(arena_radius=16.0, enable_monoliths=True, plinth_height=1.2,
+                       shrine_activate_tick=300, spawn_dist_min=0.0, spawn_dist_max=0.0,
+                       max_ticks=1800, storm_start_tick=1200, storm_end_tick=1800,
+                       reward_blind_cast_penalty=0.0, reward_hit_confirm=0.0,
+                       reward_engage_shaping=0.0),
+    }
+    if stage not in presets:
+        raise ValueError(f"Unknown curriculum stage: {stage!r}")
+    config = default_config(balance_mode)
+    return config._replace(**{
+        name: jnp.asarray(value, dtype=getattr(config, name).dtype)
+        for name, value in presets[stage].items()
+    })

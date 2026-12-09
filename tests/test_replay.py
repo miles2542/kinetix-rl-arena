@@ -29,6 +29,26 @@ from kinetix.replay import (
 )
 
 
+def test_curriculum_geometry_round_trips_with_matching_airborne_flags():
+    import jax
+    import jax.numpy as jnp
+
+    from kinetix.replay.codec import ReplayRecorder
+    from kinetix.sim import default_config, make_element_masks_1v1, reset
+
+    cfg = default_config()._replace(arena_radius=jnp.float32(10.0), enable_monoliths=jnp.bool_(False), plinth_height=jnp.float32(0.0))
+    state = reset(jax.random.PRNGKey(101), make_element_masks_1v1(1, 2), config=cfg)
+    state = state._replace(fighters=state.fighters._replace(pos=state.fighters.pos.at[0].set(jnp.array([0.0, 8.5, 0.5]))))
+    recorder = ReplayRecorder(seed=101, config=cfg)
+    recorder.record_tick(state)
+    replay = recorder.build_replay(state)
+    decoded = decode_kxr(encode_kxr(replay))
+    assert decoded.header['arena']['radius'] == 10.0
+    assert decoded.header['arena']['monoliths'] == []
+    assert decoded.header['arena']['plinths'] == []
+    assert decoded.ticks[0].fighters[0].state_flags & 32
+
+
 def _sample_replay(with_ai: bool) -> KxrReplay:
     fighters = [
         FighterFrame(
@@ -168,6 +188,23 @@ def test_drama_metrics_computation():
     assert metrics["feint_bait_count"] == 1
     assert metrics["comeback_hp_deficit"] >= 0.49
     assert 0.0 < metrics["composite_drama_score"] <= 1.0
+
+
+def test_policy_macro_cadence_keeps_every_replay_tick(tmp_path):
+    import jax
+    import jax.numpy as jnp
+    from kinetix.rl.networks import NetworkConfig, init_rl_params
+    from kinetix.rl.rollout import rollout_to_kxr
+    from kinetix.sim.config import default_config
+
+    cfg = NetworkConfig(d_model=24, num_heads=2, num_attn_layers=1, gru_hidden=32)
+    params = init_rl_params(jax.random.PRNGKey(940), cfg)
+    for terminal_tick in (1, 3, 4):
+        path = tmp_path / f"cadence_{terminal_tick}.kxr"
+        rollout_to_kxr(params, net_config=cfg, env_config=default_config()._replace(max_ticks=jnp.int32(terminal_tick)), max_ticks=6, action_repeat=2, output_path=path)
+        replay = load_kxr(path)
+        assert len(replay.ticks) == terminal_tick
+        assert replay.header["tick_hz"] == 20
 
 
 def test_showcase_match_end_to_end(tmp_path):

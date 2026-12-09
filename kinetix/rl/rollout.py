@@ -25,15 +25,24 @@ from kinetix.rl.networks import (
 )
 from kinetix.sim.config import (
     MAX_FIGHTERS,
-    NUM_AIM,
+    angle_to_polar_aim_bin,
     VERB_FIRE_1,
     VERB_IDLE,
     VERB_PRIMARY,
+    VERB_DASH,
+    VERB_GUARD_OR_CANCEL,
+    VERB_WATER_1,
+    VERB_EARTH_1,
+    VERB_AIR_1,
+    VERB_FIRE_2,
+    VERB_AIR_3,
+    POLAR_AIM_CENTER_BIN,
     EnvConfig,
     default_config,
 )
 from kinetix.sim.env import reset, step
-from kinetix.sim.obs import build_actor_observation, build_critic_state, get_action_mask
+from kinetix.sim.arena import OCT_NORMALS
+from kinetix.sim.obs import compute_reference_bearing, build_actor_observation, build_critic_state, get_action_mask
 from kinetix.sim.types import Action, ActionMask, ActorObservation, CriticState, EnvState
 
 TWO_PI: float = 2.0 * math.pi
@@ -81,9 +90,13 @@ class RolloutBatch(NamedTuple):
     last_values: jnp.ndarray  # float32[N, 2]
 
 
-def sample_element_masks(rng_key: jnp.ndarray, num_envs: int) -> jnp.ndarray:
+def sample_element_masks(rng_key: jnp.ndarray, num_envs: int, loadout_probs: jnp.ndarray | None = None) -> jnp.ndarray:
     """Sample uniform non-empty 4-element bitmasks (1..15) of shape bool[num_envs, 4, 4]."""
-    ints = jax.random.randint(rng_key, (num_envs, MAX_FIGHTERS), 1, 16, dtype=jnp.int32)
+    if loadout_probs is None:
+        ints = jax.random.randint(rng_key, (num_envs, MAX_FIGHTERS), 1, 16, dtype=jnp.int32)
+    else:
+        logits = jnp.where(loadout_probs > 0, jnp.log(jnp.maximum(loadout_probs, jnp.float32(1e-8))), -jnp.inf)
+        ints = jax.random.categorical(rng_key, logits, shape=(num_envs, MAX_FIGHTERS)) + 1
     bits = jnp.arange(4, dtype=jnp.int32)[None, None, :]
     return ((ints[..., None] >> bits) & 1).astype(jnp.bool_)
 
@@ -105,8 +118,8 @@ def dummy_bot_action(state: EnvState, mask: ActionMask, rng_key: jnp.ndarray) ->
     dist = jnp.sqrt(jnp.sum(to_target * to_target, axis=-1) + 1e-8)
     ang = jnp.mod(jnp.arctan2(to_target[:, 1], to_target[:, 0]), TWO_PI)
 
-    # Aim slightly imprecisely so an RL policy can dodge/outplay it cleanly
-    aim_sector = jnp.mod(jnp.round(ang / TWO_PI * NUM_AIM).astype(jnp.int32), NUM_AIM)
+    ref_ang, _, _ = compute_reference_bearing(f)
+    aim_sector = angle_to_polar_aim_bin(ang, ref_ang)
     move_sector = jnp.mod(jnp.round(ang / (math.pi / 4.0)).astype(jnp.int32), 8) + 1
     want_move = jnp.where(dist > 6.0, move_sector, jnp.int32(0))
     move_ok = mask.move[jnp.arange(MAX_FIGHTERS), want_move]
@@ -125,6 +138,59 @@ def dummy_bot_action(state: EnvState, mask: ActionMask, rng_key: jnp.ndarray) ->
     return Action(move=move, aim=aim_sector, verb=verb, range_tier=range_tier)
 
 
+def sparring_bot_action(state: EnvState, mask: ActionMask, rng_key: jax.Array) -> Action:
+    """Pressure visible enemies, lead shots, and evade approaching projectiles."""
+    f = state.fighters
+    rows = jnp.arange(MAX_FIGHTERS)
+    ref_ang, has_target, _ = compute_reference_bearing(f)
+    enemy = (f.team[:, None] != f.team[None, :]) & (f.active & f.alive)[None, :]
+    eff_pos = jnp.where(f.los_mask[..., None], f.pos[None, :, :], f.last_seen_pos)
+    delta = eff_pos[..., :2] - f.pos[:, None, :2]
+    d2 = jnp.sum(delta * delta, axis=-1)
+    target = jnp.argmin(jnp.where(enemy, d2, jnp.inf), axis=-1)
+    dist = jnp.sqrt(d2[rows, target] + 1e-8)
+    target_vel = jnp.where(f.los_mask[rows, target, None], f.vel[target, :2], 0.0)
+    lead = eff_pos[rows, target, :2] + target_vel * jnp.clip(dist / 20.0, 0.0, 0.5)[:, None]
+    to_lead = lead - f.pos[:, :2]
+    lead_ang = jnp.arctan2(to_lead[:, 1], to_lead[:, 0])
+    aim = angle_to_polar_aim_bin(lead_ang, ref_ang)
+    ang = jnp.arctan2(delta[rows, target, 1], delta[rows, target, 0])
+    sector = jnp.round(ang / (math.pi / 4.0)).astype(jnp.int32)
+    strafe = jnp.where((state.tick // 25) % 2 == 0, 2, -2)
+    move = jnp.mod(sector + jnp.where(dist > 7.5, 0, jnp.where(dist < 3.5, 4, strafe)), 8) + 1
+    radius = jnp.sqrt(jnp.sum(f.pos[:, :2] ** 2, axis=-1) + 1e-8)
+    min_wall = jnp.min(state.objectives.storm_radius * math.cos(math.pi / 8.0) - f.pos[:, :2] @ OCT_NORMALS.T, axis=-1)
+    inward = (state.objectives.storm_active & (radius > 0.85 * state.objectives.storm_radius)) | (min_wall < 2.0)
+    inward_sector = jnp.round(jnp.arctan2(-f.pos[:, 1], -f.pos[:, 0]) / (math.pi / 4.0)).astype(jnp.int32)
+    move = jnp.where(inward, jnp.mod(inward_sector, 8) + 1, jnp.where(has_target, move, 0))
+
+    p = state.projectiles
+    from_projectile = f.pos[:, None, :2] - p.pos[None, :, :2]
+    pd2 = jnp.sum(from_projectile ** 2, axis=-1)
+    threat = p.active[None, :] & (p.team[None, :] != f.team[:, None]) & (pd2 < 4.5 ** 2) & (jnp.sum(p.vel[None, :, :2] * from_projectile, axis=-1) > 0.0)
+    threat_idx = jnp.argmin(jnp.where(threat, pd2, jnp.inf), axis=-1)
+    incoming_ang = jnp.arctan2(p.pos[threat_idx, 1] - f.pos[:, 1], p.pos[threat_idx, 0] - f.pos[:, 0])
+    dodge_ang = jnp.arctan2(p.vel[threat_idx, 1], p.vel[threat_idx, 0]) + math.pi / 2.0
+    dodge_move = jnp.mod(jnp.round(dodge_ang / (math.pi / 4.0)).astype(jnp.int32), 8) + 1
+    dodge = jnp.any(threat, axis=-1) & mask.verb[:, VERB_DASH] & mask.move[rows, dodge_move]
+    guard = jnp.any(threat, axis=-1) & ~dodge & mask.verb[:, VERB_GUARD_OR_CANCEL]
+
+    choices = jnp.array([VERB_FIRE_2, VERB_AIR_3, VERB_FIRE_1, VERB_WATER_1, VERB_EARTH_1, VERB_AIR_1, VERB_PRIMARY])
+    available = mask.verb[:, choices] & ((jnp.arange(7)[None, :] >= 2) | (dist[:, None] <= 4.5))
+    offense = choices[jnp.argmax(available, axis=-1)]
+    fire = has_target & f.los_mask[rows, target] & (dist <= 12.0) & jnp.any(available, axis=-1)
+    verb = jnp.where(dodge, VERB_DASH, jnp.where(guard, VERB_GUARD_OR_CANCEL, jnp.where(fire, offense, VERB_IDLE)))
+    move = jnp.where(dodge, dodge_move, move)
+    aim = jnp.where(dodge | guard, angle_to_polar_aim_bin(jnp.where(dodge, dodge_ang, incoming_ang), ref_ang), aim)
+    range_tier = jnp.where(dist <= 4.5, 1, jnp.where(dist <= 8.5, 2, 3))
+
+    def legal(value, allowed, fallback):
+        fallback = jnp.where(allowed[:, fallback], fallback, jnp.argmax(allowed, axis=-1))
+        return jnp.where(allowed[rows, value], value, fallback).astype(jnp.int32)
+
+    return Action(legal(move, mask.move, 0), legal(aim, mask.aim, POLAR_AIM_CENTER_BIN), legal(verb, mask.verb, VERB_IDLE), legal(range_tier, mask.range_tier, 0))
+
+
 def init_rollout_carry(
     rng_key: jnp.ndarray,
     num_envs: int,
@@ -133,6 +199,7 @@ def init_rollout_carry(
     *,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     use_team_symmetry: bool = True,
 ) -> RolloutCarry:
     """Initialize vectorized environments and zero GRU carries."""
@@ -148,7 +215,7 @@ def init_rollout_carry(
             fixed_element_masks.astype(jnp.bool_)[None, :, :], (num_envs, MAX_FIGHTERS, 4)
         )
     else:
-        elem_masks = sample_element_masks(k_elem, num_envs)
+        elem_masks = sample_element_masks(k_elem, num_envs, loadout_probs)
 
     env_state = jax.vmap(reset, in_axes=(0, 0, None, None))(
         env_keys, elem_masks, active_mask, env_config
@@ -255,16 +322,30 @@ def _where_batch(cond: jnp.ndarray, new_tree: Any, old_tree: Any) -> Any:
     return jax.tree.map(_sel, new_tree, old_tree)
 
 
+def step_macro(state, action, config, *, action_repeat: int = 2, record_events: bool = False):
+    """Advance physics while firing the requested verb only on the first tick."""
+    if action_repeat not in (1, 2):
+        raise ValueError("action_repeat must be 1 or 2")
+    s1, r0, d0, info0 = step(state, action, config, record_events=record_events)
+    if action_repeat == 1:
+        return s1, r0, d0, info0
+    act1 = action._replace(verb=jnp.zeros_like(action.verb), range_tier=jnp.zeros_like(action.range_tier))
+    s2, r1, d1, info1 = step(s1, act1, config, record_events=record_events)
+    return s2, r0 + r1, d0 | d1, info1
+
+
 def collect_rollout(
     carry: RolloutCarry,
     learner_params: RLParams,
     opponent_params: Any,
     *,
     rollout_len: int,
+    action_repeat: int = 2,
     net_config: NetworkConfig,
     env_config: EnvConfig,
     active_mask: jnp.ndarray | None = None,
     fixed_element_masks: jnp.ndarray | None = None,
+    loadout_probs: jnp.ndarray | None = None,
     use_team_symmetry: bool = True,
     train_both_teams: bool = False,
     opponent_policy_fn: OpponentPolicyFn | None = None,
@@ -289,7 +370,7 @@ def collect_rollout(
         k_act, k_opp, k_rst, k_elem, k_team, k_next = jax.random.split(c.rng_key, 6)
 
         obs = jax.vmap(build_actor_observation, in_axes=(0, None))(c.env_state, env_config)
-        cstate = jax.vmap(build_critic_state, in_axes=(0, None))(c.env_state, env_config)
+        cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(c.env_state, env_config, jnp.full_like(c.learner_team, -1) if train_both_teams else c.learner_team)
         amask = jax.vmap(get_action_mask)(c.env_state)
 
         values, new_critic_carry = critic.apply(
@@ -307,14 +388,20 @@ def collect_rollout(
                 learner_out = actor.apply(
                     learner_params.actor, obs_act, a_carry_act, prev_done_act
                 )
-                action_act, learner_lp_act, _ = sample_action(k_act, learner_out.logits, amask_act)
+                action_act, learner_lp_act, _ = sample_action(
+                    k_act, learner_out.logits, amask_act,
+                    actor=actor, params=learner_params.actor, policy_h=learner_out.policy_h,
+                )
                 action = scatter_1v1_both_slots(action_act, slot_axis=1)
                 learner_lp = scatter_1v1_both_slots(learner_lp_act, slot_axis=1)
                 next_actor_carry = scatter_1v1_both_slots(learner_out.carry, slot_axis=1)
             else:
                 prev_done_f = jnp.broadcast_to(c.prev_done[:, None], (num_envs, MAX_FIGHTERS))
                 learner_out = actor.apply(learner_params.actor, obs, c.actor_carry, prev_done_f)
-                action, learner_lp, _ = sample_action(k_act, learner_out.logits, amask)
+                action, learner_lp, _ = sample_action(
+                    k_act, learner_out.logits, amask,
+                    actor=actor, params=learner_params.actor, policy_h=learner_out.policy_h,
+                )
                 next_actor_carry = learner_out.carry
             new_opp_carry = next_actor_carry
         else:
@@ -327,7 +414,10 @@ def collect_rollout(
             learner_out = actor.apply(
                 learner_params.actor, learner_obs, learner_a_carry, prev_done_s
             )
-            learner_act_s, learner_lp_s, _ = sample_action(k_act, learner_out.logits, learner_amask)
+            learner_act_s, learner_lp_s, _ = sample_action(
+                k_act, learner_out.logits, learner_amask,
+                actor=actor, params=learner_params.actor, policy_h=learner_out.policy_h,
+            )
 
             opp_team = jnp.int8(1) - c.learner_team
             if opponent_policy_fn is not None:
@@ -342,7 +432,10 @@ def collect_rollout(
                     c.opp_actor_carry, opp_team, slots_per_team, slot_axis=1
                 )
                 opp_out = actor.apply(opponent_params, opp_obs, opp_a_carry, prev_done_s)
-                opp_act_s, _, _ = sample_action(k_opp, opp_out.logits, opp_amask)
+                opp_act_s, _, _ = sample_action(
+                    k_opp, opp_out.logits, opp_amask,
+                    actor=actor, params=opponent_params, policy_h=opp_out.policy_h,
+                )
                 new_opp_carry = scatter_team_slots(
                     jnp.zeros_like(opp_out.carry),
                     opp_out.carry,
@@ -370,7 +463,7 @@ def collect_rollout(
             )
 
         next_state, rewards, done, _info = jax.vmap(
-            lambda s, a, cfg: step(s, a, cfg, record_events=False), in_axes=(0, 0, None)
+            lambda s, a, cfg: step_macro(s, a, cfg, action_repeat=action_repeat, record_events=False), in_axes=(0, 0, None)
         )(c.env_state, action, env_config)
 
         slot_alive = c.env_state.fighters.active & c.env_state.fighters.alive
@@ -401,7 +494,7 @@ def collect_rollout(
                 fixed_element_masks.astype(jnp.bool_)[None, :, :], (num_envs, MAX_FIGHTERS, 4)
             )
         else:
-            reset_elem = sample_element_masks(k_elem, num_envs)
+            reset_elem = sample_element_masks(k_elem, num_envs, loadout_probs)
         fresh_states = jax.vmap(reset, in_axes=(0, 0, None, None))(
             reset_keys, reset_elem, active_mask, env_config
         )
@@ -427,7 +520,7 @@ def collect_rollout(
     final_carry, transitions = jax.lax.scan(_scan_step, carry, None, length=rollout_len)
 
     # Bootstrap V(s_T) for GAE (if done_{T-1} is True, GAE multiplies this by 0.0)
-    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None))(final_carry.env_state, env_config)
+    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(final_carry.env_state, env_config, jnp.full_like(final_carry.learner_team, -1) if train_both_teams else final_carry.learner_team)
     last_values, _ = critic.apply(
         learner_params.critic,
         last_cstate,
@@ -454,6 +547,7 @@ def rollout_to_kxr(
     active_mask: jnp.ndarray | None = None,
     seed: int = 42,
     max_ticks: int = 600,
+    action_repeat: int = 2,
     policy_ids: tuple[str, str, str, str] = ("rl_team0", "rl_team0", "rl_team1", "rl_team1"),
     policy_elos: tuple[float, float, float, float] = (1500.0, 1500.0, 1500.0, 1500.0),
     output_path: str | Path | None = None,
@@ -498,7 +592,10 @@ def rollout_to_kxr(
         zeros_done = jnp.zeros((MAX_FIGHTERS,), dtype=jnp.bool_)
 
         out0 = actor.apply(team0_params.actor, obs, c0, zeros_done)
-        act0, _, ent0 = sample_action(k0, out0.logits, amask)
+        act0, _, ent0 = sample_action(
+            k0, out0.logits, amask,
+            actor=actor, params=team0_params.actor, policy_h=out0.policy_h,
+        )
 
         if team1_policy_fn is not None:
             act1 = team1_policy_fn(st, amask, k1)
@@ -508,7 +605,10 @@ def rollout_to_kxr(
             w1 = jnp.zeros_like(out0.top4_attention_weights)
         else:
             out1 = actor.apply(team1_actor_params, obs, c1, zeros_done)
-            act1, _, ent1 = sample_action(k1, out1.logits, amask)
+            act1, _, ent1 = sample_action(
+                k1, out1.logits, amask,
+                actor=actor, params=team1_actor_params, policy_h=out1.policy_h,
+            )
             out1_carry = out1.carry
             ids1 = out1.top4_entity_ids
             w1 = out1.top4_attention_weights
@@ -521,8 +621,7 @@ def rollout_to_kxr(
         attn_ids = jnp.where(is_t0[:, None], out0.top4_entity_ids, ids1)
         attn_w = jnp.where(is_t0[:, None], out0.top4_attention_weights, w1)
 
-        next_st, _rew, _done, info = step(st, action, env_config)
-        return next_st, out0.carry, out1_carry, new_cc, vals, ent, attn_ids, attn_w, info
+        return action, out0.carry, out1_carry, new_cc, vals, ent, attn_ids, attn_w
 
     recorder = ReplayRecorder(
         seed=seed,
@@ -532,13 +631,20 @@ def rollout_to_kxr(
         has_ai_telemetry=True,
     )
 
-    for _ in range(max_ticks):
+    if action_repeat not in (1, 2):
+        raise ValueError("action_repeat must be 1 or 2")
+    physics_step = jax.jit(lambda s, a: step(s, a, env_config))
+    for t in range(max_ticks):
         if bool(state.done):
             break
-        rng_key, k_step = jax.random.split(rng_key)
-        state, a0_carry, a1_carry, c_carry, vals, ent, attn_ids, attn_w, info = _tick_fn(
-            state, a0_carry, a1_carry, c_carry, k_step
-        )
+        if t % action_repeat == 0:
+            rng_key, k_step = jax.random.split(rng_key)
+            action, a0_carry, a1_carry, c_carry, vals, ent, attn_ids, attn_w = _tick_fn(
+                state, a0_carry, a1_carry, c_carry, k_step
+            )
+        else:
+            action = action._replace(verb=jnp.zeros_like(action.verb), range_tier=jnp.zeros_like(action.range_tier))
+        state, _, _, info = physics_step(state, action)
 
         vals_np = np.asarray(vals, dtype=np.float32)
         ent_np = np.asarray(ent, dtype=np.float32)
@@ -593,6 +699,8 @@ def rollout_to_kxr(
                 )
             )
         recorder.record_tick(state, tick_events=info.events, ai_telemetry=ai_frames)
+        if bool(state.done):
+            break
 
     replay = recorder.build_replay(state)
     if output_path is not None:
