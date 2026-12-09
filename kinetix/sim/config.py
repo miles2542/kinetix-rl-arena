@@ -253,7 +253,17 @@ class EnvConfig(NamedTuple):
     reward_ko_bonus: jnp.ndarray = jnp.float32(1.0)
     reward_win_bonus: jnp.ndarray = jnp.float32(2.0)
     reward_shrine_bonus: jnp.ndarray = jnp.float32(0.25)
-    reward_reaction_bonus: jnp.ndarray = jnp.float32(0.15)
+    reward_reaction_bonus: jnp.ndarray = jnp.float32(0.0)
+    reward_hp_delta_scale: jnp.ndarray = jnp.float32(1.0)
+    reward_draw_penalty: jnp.ndarray = jnp.float32(-0.5)
+    reward_blind_cast_penalty: jnp.ndarray = jnp.float32(0.0)
+    reward_hit_confirm: jnp.ndarray = jnp.float32(0.0)
+    reward_engage_shaping: jnp.ndarray = jnp.float32(0.0)
+    arena_radius: jnp.ndarray = jnp.float32(R_ARENA)
+    enable_monoliths: jnp.ndarray = jnp.bool_(True)
+    plinth_height: jnp.ndarray = jnp.float32(PLINTH_HEIGHT)
+    spawn_dist_min: jnp.ndarray = jnp.float32(0.0)
+    spawn_dist_max: jnp.ndarray = jnp.float32(0.0)
 
 
 def default_config(balance_mode: int = BALANCE_COMPETITIVE) -> EnvConfig:

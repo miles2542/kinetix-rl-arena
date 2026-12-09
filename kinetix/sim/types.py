@@ -225,10 +225,10 @@ class ActorObservation(NamedTuple):
     Enemies behind LoS are masked and replaced with their decaying last-seen ghost.
     """
 
-    self_features: jnp.ndarray  # float32[4, 48]
-    fighter_tokens: jnp.ndarray  # float32[4, 4, 24]
+    self_features: jnp.ndarray  # float32[4, 63]
+    fighter_tokens: jnp.ndarray  # float32[4, 4, 30]
     fighter_mask: jnp.ndarray  # bool[4, 4]
-    projectile_tokens: jnp.ndarray  # float32[4, 32, 14]
+    projectile_tokens: jnp.ndarray  # float32[4, 32, 19]
     projectile_mask: jnp.ndarray  # bool[4, 32]
     zone_tokens: jnp.ndarray  # float32[4, 16, 14]
     zone_mask: jnp.ndarray  # bool[4, 16]
@@ -242,13 +242,13 @@ class CriticState(NamedTuple):
 
     fighter_tokens: jnp.ndarray  # float32[4, 32]
     fighter_mask: jnp.ndarray  # bool[4]
-    projectile_tokens: jnp.ndarray  # float32[32, 14]
+    projectile_tokens: jnp.ndarray  # float32[32, 19]
     projectile_mask: jnp.ndarray  # bool[32]
     zone_tokens: jnp.ndarray  # float32[16, 14]
     zone_mask: jnp.ndarray  # bool[16]
     pillar_tokens: jnp.ndarray  # float32[16, 10]
     pillar_mask: jnp.ndarray  # bool[16]
-    global_features: jnp.ndarray  # float32[16]
+    global_features: jnp.ndarray  # float32[17]
 
 
 class StepInfo(NamedTuple):

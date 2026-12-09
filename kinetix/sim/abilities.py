@@ -28,7 +28,7 @@ VERB_REQUIRED_ELEM = jnp.array(
 VERB_ENERGY_COST = jnp.array(
     [
         0.0,  # 0 IDLE
-        0.0,  # 1 PRIMARY (generates energy on hit)
+        4.0,  # 1 PRIMARY (generates energy on hit)
         12.0,  # 2 DASH
         8.0,  # 3 GUARD_OR_CANCEL (0 cost on feint cancel)
         15.0,  # 4 FIRE_1 Fireball

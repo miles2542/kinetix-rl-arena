@@ -32,9 +32,9 @@ PLINTH_XY = jnp.array(PLINTH_COORDS, dtype=jnp.float32)  # float32[2, 2]
 MONOLITH_XY = jnp.array(MONOLITH_COORDS, dtype=jnp.float32)  # float32[4, 2]
 
 
-def init_static_pillars() -> PillarState:
+def init_static_pillars(enable_monoliths=True) -> PillarState:
     """Create initial PillarState with the 4 static basalt monoliths in slots 0..3."""
-    active = jnp.zeros((MAX_PILLARS,), dtype=jnp.bool_).at[:STATIC_PILLAR_COUNT].set(True)
+    active = jnp.zeros((MAX_PILLARS,), dtype=jnp.bool_).at[:STATIC_PILLAR_COUNT].set(jnp.bool_(enable_monoliths))
     is_static = jnp.zeros((MAX_PILLARS,), dtype=jnp.bool_).at[:STATIC_PILLAR_COUNT].set(True)
     pos = jnp.zeros((MAX_PILLARS, 3), dtype=jnp.float32)
     pos = pos.at[:STATIC_PILLAR_COUNT, :2].set(MONOLITH_XY)
@@ -63,9 +63,9 @@ def init_static_pillars() -> PillarState:
     )
 
 
-def clamp_to_octagon(xy: jnp.ndarray, margin: float = 0.0) -> jnp.ndarray:
+def clamp_to_octagon(xy: jnp.ndarray, margin: float = 0.0, arena_radius=R_ARENA) -> jnp.ndarray:
     """Smoothly clamp 2D position(s) (..., 2) inside the regular octagon with optional margin."""
-    limit = OCT_APOTHEM - margin
+    limit = arena_radius * math.cos(math.pi / 8.0) - margin
     # Two-pass projection onto the 8 half-spaces guarantees exact octagon containment even at corners
     pos = xy
     for _ in range(2):
@@ -80,7 +80,7 @@ def clamp_to_octagon(xy: jnp.ndarray, margin: float = 0.0) -> jnp.ndarray:
     return pos
 
 
-def ground_height_at(xy: jnp.ndarray) -> jnp.ndarray:
+def ground_height_at(xy: jnp.ndarray, plinth_height=PLINTH_HEIGHT) -> jnp.ndarray:
     """Compute continuous walkable ground elevation z_ground(x, y) for shape (..., 2).
 
     Returns 0.0 on the main floor, ramps linearly from 0.0 at ramp_r=4.2m to h=1.2m
@@ -90,23 +90,24 @@ def ground_height_at(xy: jnp.ndarray) -> jnp.ndarray:
     dist = jnp.sqrt(jnp.sum(diff * diff, axis=-1) + EPS)  # (..., 2)
     ramp_span = PLINTH_RAMP_RADIUS - PLINTH_TOP_RADIUS
     t = jnp.clip((PLINTH_RAMP_RADIUS - dist) / ramp_span, 0.0, 1.0)
-    heights = t * PLINTH_HEIGHT
+    heights = t * plinth_height
     return jnp.max(heights, axis=-1)
 
 
-def is_outside_octagon(xy: jnp.ndarray, margin: float = 0.0) -> jnp.ndarray:
+def is_outside_octagon(xy: jnp.ndarray, margin: float = 0.0, arena_radius=R_ARENA) -> jnp.ndarray:
     """Return True if 2D point(s) (..., 2) lie outside the octagon (minus margin)."""
     proj = jnp.einsum("...d,kd->...k", xy, OCT_NORMALS)
-    return jnp.any(proj > (OCT_APOTHEM - margin), axis=-1)
+    return jnp.any(proj > (arena_radius * math.cos(math.pi / 8.0) - margin), axis=-1)
 
 
-def arena_header_dict() -> dict:
+def arena_header_dict(config=None) -> dict:
     """Return canonical arena geometry dict for the .kxr JSON header (Spec Section 3.2)."""
     return {
-        "radius": float(R_ARENA),
+        "radius": float(R_ARENA if config is None else config.arena_radius),
         "monoliths": [
             {"x": float(x), "y": float(y), "r": float(MONOLITH_RADIUS), "h": float(MONOLITH_HEIGHT)}
             for (x, y) in MONOLITH_COORDS
+            if config is None or bool(config.enable_monoliths)
         ],
         "plinths": [
             {
@@ -114,9 +115,10 @@ def arena_header_dict() -> dict:
                 "y": float(y),
                 "top_r": float(PLINTH_TOP_RADIUS),
                 "ramp_r": float(PLINTH_RAMP_RADIUS),
-                "h": float(PLINTH_HEIGHT),
+                "h": float(PLINTH_HEIGHT if config is None else config.plinth_height),
             }
             for (x, y) in PLINTH_COORDS
+            if config is None or float(config.plinth_height) > 0.0
         ],
         "shrine": {
             "x": float(SHRINE_POS[0]),

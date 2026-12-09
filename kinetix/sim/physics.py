@@ -10,6 +10,8 @@ from kinetix.sim.config import (
     FIGHTER_EYE_OFFSET,
     FIGHTER_HEIGHT,
     FIGHTER_RADIUS,
+    PLINTH_HEIGHT,
+    R_ARENA,
     ZONE_MIST,
     ZONE_STEAM,
 )
@@ -156,6 +158,7 @@ def resolve_fighter_pillar_collisions(
     vel: jnp.ndarray,
     alive_mask: jnp.ndarray,
     pillars: PillarState,
+    arena_radius=R_ARENA,
 ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Push fighters out of solid pillars unless they are airborne above pillar top.
 
@@ -179,7 +182,7 @@ def resolve_fighter_pillar_collisions(
     normal = diff / dist[:, :, None]  # (4, 16, 2)
     penetration = jnp.where(colliding, min_dist - dist, 0.0)  # (4, 16)
     push = jnp.sum(normal * penetration[:, :, None], axis=1)  # (4, 2)
-    new_xy = clamp_to_octagon(pos[:, :2] + push, margin=FIGHTER_RADIUS)
+    new_xy = clamp_to_octagon(pos[:, :2] + push, margin=FIGHTER_RADIUS, arena_radius=arena_radius)
     new_pos = pos.at[:, :2].set(new_xy)
 
     # Detect high-speed wall slam (e.g. knocked into an Earthen Pillar or monolith)
@@ -207,6 +210,7 @@ def resolve_fighter_pillar_collisions(
 def resolve_fighter_fighter_collisions(
     pos: jnp.ndarray,
     alive_mask: jnp.ndarray,
+    arena_radius=R_ARENA,
 ) -> jnp.ndarray:
     """Soft-separate overlapping alive fighters on the same height layer."""
     diff = pos[:, None, :2] - pos[None, :, :2]  # (4, 4, 2)
@@ -220,7 +224,7 @@ def resolve_fighter_fighter_collisions(
     normal = diff / dist[:, :, None]
     push_mag = jnp.where(overlapping, 0.5 * (min_dist - dist), 0.0)
     push = jnp.sum(normal * push_mag[:, :, None], axis=1)
-    new_xy = clamp_to_octagon(pos[:, :2] + push, margin=FIGHTER_RADIUS)
+    new_xy = clamp_to_octagon(pos[:, :2] + push, margin=FIGHTER_RADIUS, arena_radius=arena_radius)
     return pos.at[:, :2].set(new_xy)
 
 
@@ -229,12 +233,16 @@ def integrate_fighter_vertical(
     vel: jnp.ndarray,
     dt: jnp.ndarray,
     gravity: jnp.ndarray,
+    plinth_height: jnp.ndarray | float = PLINTH_HEIGHT,
+    z_max: float = 5.0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Integrate vertical motion with gravity and snap smoothly to plinth/floor ground height."""
-    ground_z = ground_height_at(pos[:, :2])  # (4,)
+    ground_z = ground_height_at(pos[:, :2], plinth_height)  # (4,)
     new_vz = vel[:, 2] - gravity * dt
     new_z = pos[:, 2] + new_vz * dt
     on_ground = new_z <= ground_z
     final_z = jnp.where(on_ground, ground_z, new_z)
     final_vz = jnp.where(on_ground, jnp.maximum(0.0, new_vz), new_vz)
+    final_z = jnp.minimum(final_z, z_max)
+    final_vz = jnp.where(new_z >= z_max, jnp.minimum(final_vz, 0.0), final_vz)
     return pos.at[:, 2].set(final_z), vel.at[:, 2].set(final_vz)

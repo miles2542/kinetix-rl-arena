@@ -5,6 +5,7 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from kinetix.sim import (
     Action,
@@ -61,6 +62,154 @@ from kinetix.sim.config import (
     ZONE_WATER_WAKE,
 )
 from kinetix.sim.reactions import spawn_dynamic_pillar, spawn_projectile, spawn_zone
+
+
+@pytest.mark.parametrize('verb', [VERB_AIR_2, VERB_DASH])
+def test_air_launches_require_ground(verb):
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(93), make_element_masks_1v1(8, 1), config=cfg)
+    f = state.fighters._replace(
+        pos=state.fighters.pos.at[0, 2].set(3.0),
+        vel=state.fighters.vel.at[0, 2].set(-1.0),
+    )
+    if verb == VERB_AIR_2:
+        f = f._replace(cast_ability=f.cast_ability.at[0].set(verb), cast_startup=f.cast_startup.at[0].set(1), cast_range_tier=f.cast_range_tier.at[0].set(0))
+    result, _, _, _ = step(state._replace(fighters=f), _act(v0=verb if verb == VERB_DASH else 0), cfg)
+    assert float(result.fighters.vel[0, 2]) == pytest.approx(-1.6)
+    assert float(result.fighters.pos[0, 2]) < 3.0
+
+
+@pytest.mark.parametrize('verb', [VERB_EARTH_2, VERB_EARTH_3, VERB_AIR_3, VERB_FIRE_3])
+@pytest.mark.parametrize('target_z, expect_hit', [(0.0, True), (4.5, False)])
+def test_area_hits_respect_elevation(verb, target_z, expect_hit):
+    from kinetix.sim.config import ZONE_INFERNO_TELEGRAPH
+
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(94), make_element_masks_1v1(15, 2), config=cfg)
+    f = state.fighters._replace(
+        pos=state.fighters.pos.at[0].set(jnp.array([0.0, 0.0, 0.0])).at[2].set(jnp.array([1.4, 0.0, target_z])),
+        cast_ability=state.fighters.cast_ability.at[0].set(verb),
+        cast_startup=state.fighters.cast_startup.at[0].set(1),
+        cast_range_tier=state.fighters.cast_range_tier.at[0].set(0),
+    )
+    state = state._replace(fighters=f)
+    if verb == VERB_FIRE_3:
+        state = state._replace(fighters=f._replace(cast_ability=f.cast_ability.at[0].set(0)), zones=spawn_zone(
+            state.zones, jnp.bool_(True), jnp.zeros(3), jnp.zeros(2), jnp.float32(2.8), jnp.float32(2.5),
+            jnp.uint8(ZONE_INFERNO_TELEGRAPH), jnp.uint8(ELEM_FIRE), jnp.int8(0), jnp.int8(0), jnp.int16(1), jnp.float32(1.0),
+        ))
+    result, _, _, _ = step(state, _act(), cfg)
+    assert (float(result.fighters.hp[2]) < 100.0) == expect_hit
+
+
+def test_seismic_slam_cannot_hit_ground_from_above():
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(102), make_element_masks_1v1(4, 2), config=cfg)
+    f = state.fighters._replace(
+        pos=state.fighters.pos.at[0].set(jnp.array([0.0, 0.0, 3.0])).at[2].set(jnp.array([1.4, 0.0, 0.0])),
+        cast_ability=state.fighters.cast_ability.at[0].set(VERB_EARTH_3),
+        cast_startup=state.fighters.cast_startup.at[0].set(1),
+    )
+    result, _, _, _ = step(state._replace(fighters=f), _act(), cfg)
+    assert float(result.fighters.hp[2]) == 100.0
+
+
+def test_hp_fraction_reward_is_zero_sum_and_excludes_storm():
+    cfg = default_config(balance_mode=BALANCE_UNBOUND_AVATAR)
+    state = reset(jax.random.PRNGKey(95), make_element_masks_1v1(15, 1), config=cfg)
+    state = state._replace(fighters=state.fighters._replace(
+        ignited_ticks=state.fighters.ignited_ticks.at[0].set(20),
+        ignited_dps=state.fighters.ignited_dps.at[0].set(10.0),
+        ignited_src=state.fighters.ignited_src.at[0].set(2),
+    ))
+    result, reward, _, _ = step(state, _act(), cfg)
+    expected = float(result.fighters.hp[0] - state.fighters.hp[0]) / 145.0
+    np.testing.assert_allclose(np.asarray(reward)[[0, 2]], [expected, -expected], atol=1e-7)
+    storm_cfg = cfg._replace(storm_start_tick=jnp.int32(0), storm_start_radius=jnp.float32(5.0), storm_end_radius=jnp.float32(5.0))
+    result_storm, storm_reward, _, _ = step(state, _act(), storm_cfg)
+    assert float(result_storm.fighters.hp[2]) < float(result.fighters.hp[2])
+    np.testing.assert_allclose(storm_reward, reward, atol=1e-7)
+
+
+def test_draw_penalty_and_primary_miss_energy_cost():
+    from kinetix.sim.abilities import VERB_ENERGY_COST
+
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(96), make_element_masks_1v1(1, 2), config=cfg)
+    result, _, _, _ = step(state, _act(v0=VERB_PRIMARY), cfg)
+    assert float(VERB_ENERGY_COST[VERB_PRIMARY]) == 4.0
+    assert float(result.fighters.energy[0]) == pytest.approx(46.6, abs=1e-5)
+    _, reward, done, _ = step(state, _act(), cfg._replace(max_ticks=jnp.int32(1)))
+    assert bool(done)
+    np.testing.assert_array_equal(reward, [-0.5, 0.0, -0.5, 0.0])
+
+
+def test_world_reaction_telemetry_has_no_farming_reward():
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(97), make_element_masks_1v1(12, 1), config=cfg)
+    state = state._replace(
+        pillars=spawn_dynamic_pillar(state.pillars, jnp.bool_(True), jnp.zeros(2), jnp.int8(0), jnp.int8(0)),
+        zones=spawn_zone(state.zones, jnp.bool_(True), jnp.array([0.5, 0.0, 0.0]), jnp.zeros(2),
+                         jnp.float32(3.0), jnp.float32(2.6), jnp.uint8(ZONE_VORTEX), jnp.uint8(ELEM_AIR),
+                         jnp.int8(0), jnp.int8(0), jnp.int16(30), jnp.float32(1.0)),
+    )
+    _, reward, _, info = step(state, _act(), cfg)
+    events = info.events
+    assert bool(jnp.any(events.valid & (events.event_type == EVENT_REACTION) & (events.dst == -1)))
+    assert int(jnp.sum(info.reactions_triggered)) > 0
+    np.testing.assert_array_equal(reward, jnp.zeros(4))
+
+
+@pytest.mark.parametrize('guarded', [False, True])
+@pytest.mark.parametrize('record_events', [False, True])
+def test_hit_confirm_reward_requires_unguarded_hit(guarded, record_events):
+    cfg = default_config()._replace(reward_hp_delta_scale=jnp.float32(0.0), reward_hit_confirm=jnp.float32(0.25))
+    state = reset(jax.random.PRNGKey(98), make_element_masks_1v1(1, 2), config=cfg)
+    f = state.fighters._replace(
+        pos=state.fighters.pos.at[0].set(jnp.array([-3.0, 0.0, 0.0])).at[2].set(jnp.zeros(3)),
+        guard_ticks=state.fighters.guard_ticks.at[2].set(5 if guarded else 0),
+    )
+    state = state._replace(fighters=f, projectiles=spawn_projectile(
+        state.projectiles, jnp.bool_(True), jnp.array([-1.0, 0.0, 0.9]), jnp.array([20.0, 0.0, 0.0]),
+        jnp.float32(0.3), jnp.int8(0), jnp.int8(0), jnp.uint8(ELEM_FIRE), jnp.uint8(VERB_PRIMARY),
+        jnp.float32(10.0), jnp.float32(0.0), jnp.int16(5), jnp.uint8(0),
+    ))
+    _, reward, _, _ = step(state, _act(), cfg, record_events=record_events)
+    np.testing.assert_array_equal(reward, [0.0 if guarded else 0.25, 0.0, 0.0, 0.0])
+
+
+@pytest.mark.parametrize('bearing, obstacle, expected', [
+    (0.0, 'none', 0.0), (np.pi, 'none', -0.2), (0.0, 'pillar', -0.2), (0.0, 'wall', -0.2),
+])
+def test_blind_cast_penalty_checks_bearing_and_nearby_geometry(bearing, obstacle, expected):
+    cfg = default_config()._replace(reward_blind_cast_penalty=jnp.float32(0.2), reward_hp_delta_scale=jnp.float32(0.0))
+    state = reset(jax.random.PRNGKey(99), make_element_masks_1v1(1, 2), config=cfg)
+    origin = 15.0 if obstacle == 'wall' else 0.0
+    f = state.fighters._replace(
+        pos=state.fighters.pos.at[0].set(jnp.array([origin, 0.0, 0.0])).at[2].set(jnp.array([origin + 5.0, 0.0, 0.0])),
+        los_mask=jnp.ones((4, 4), dtype=jnp.bool_),
+        cast_ability=state.fighters.cast_ability.at[0].set(VERB_PRIMARY),
+        cast_startup=state.fighters.cast_startup.at[0].set(1),
+        cast_aim=state.fighters.cast_aim.at[0].set(bearing),
+    )
+    pillars = state.pillars
+    if obstacle == 'pillar':
+        pillars = spawn_dynamic_pillar(pillars, jnp.bool_(True), jnp.array([2.0, 0.0]), jnp.int8(2), jnp.int8(1))
+    _, reward, _, _ = step(state._replace(fighters=f, pillars=pillars), _act(), cfg)
+    assert float(reward[0]) == pytest.approx(expected)
+
+
+def test_engagement_shaping_is_potential_delta_and_stops_at_terminal():
+    cfg = default_config()._replace(reward_engage_shaping=jnp.float32(0.1))
+    state = reset(jax.random.PRNGKey(100), make_element_masks_1v1(1, 2), config=cfg)
+    result, reward, _, _ = step(state, _act(m0=1), cfg)
+    before = np.linalg.norm(np.asarray(state.fighters.pos[0, :2] - state.fighters.pos[2, :2]))
+    after = np.linalg.norm(np.asarray(result.fighters.pos[0, :2] - result.fighters.pos[2, :2]))
+    np.testing.assert_allclose(np.asarray(reward)[[0, 2]], 0.1 * (before - after), atol=1e-6)
+    terminal, reward, _, _ = step(state, _act(m0=1), cfg._replace(max_ticks=jnp.int32(1)))
+    np.testing.assert_array_equal(reward, [-0.5, 0.0, -0.5, 0.0])
+    _, reward, _, _ = step(terminal, _act(m0=1), cfg)
+    np.testing.assert_array_equal(reward, jnp.zeros(4))
 
 
 def _act(v0=0, v2=0, m0=0, m2=0, a0=0, a2=32, t0=1, t2=1) -> Action:

@@ -29,6 +29,26 @@ from kinetix.replay import (
 )
 
 
+def test_curriculum_geometry_round_trips_with_matching_airborne_flags():
+    import jax
+    import jax.numpy as jnp
+
+    from kinetix.replay.codec import ReplayRecorder
+    from kinetix.sim import default_config, make_element_masks_1v1, reset
+
+    cfg = default_config()._replace(arena_radius=jnp.float32(10.0), enable_monoliths=jnp.bool_(False), plinth_height=jnp.float32(0.0))
+    state = reset(jax.random.PRNGKey(101), make_element_masks_1v1(1, 2), config=cfg)
+    state = state._replace(fighters=state.fighters._replace(pos=state.fighters.pos.at[0].set(jnp.array([0.0, 8.5, 0.5]))))
+    recorder = ReplayRecorder(seed=101, config=cfg)
+    recorder.record_tick(state)
+    replay = recorder.build_replay(state)
+    decoded = decode_kxr(encode_kxr(replay))
+    assert decoded.header['arena']['radius'] == 10.0
+    assert decoded.header['arena']['monoliths'] == []
+    assert decoded.header['arena']['plinths'] == []
+    assert decoded.ticks[0].fighters[0].state_flags & 32
+
+
 def _sample_replay(with_ai: bool) -> KxrReplay:
     fighters = [
         FighterFrame(

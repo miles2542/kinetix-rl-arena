@@ -792,10 +792,10 @@ def init_critic_carry(batch_shape: tuple[int, ...], config: NetworkConfig = Netw
 
 def _dummy_actor_obs() -> ActorObservation:
     return ActorObservation(
-        self_features=jnp.zeros((MAX_FIGHTERS, 48), dtype=jnp.float32),
-        fighter_tokens=jnp.zeros((MAX_FIGHTERS, MAX_FIGHTERS, 24), dtype=jnp.float32),
+        self_features=jnp.zeros((MAX_FIGHTERS, 63), dtype=jnp.float32),
+        fighter_tokens=jnp.zeros((MAX_FIGHTERS, MAX_FIGHTERS, 30), dtype=jnp.float32),
         fighter_mask=jnp.ones((MAX_FIGHTERS, MAX_FIGHTERS), dtype=jnp.bool_),
-        projectile_tokens=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES, 14), dtype=jnp.float32),
+        projectile_tokens=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES, 19), dtype=jnp.float32),
         projectile_mask=jnp.zeros((MAX_FIGHTERS, MAX_PROJECTILES), dtype=jnp.bool_),
         zone_tokens=jnp.zeros((MAX_FIGHTERS, MAX_ZONES, 14), dtype=jnp.float32),
         zone_mask=jnp.zeros((MAX_FIGHTERS, MAX_ZONES), dtype=jnp.bool_),
@@ -809,13 +809,13 @@ def _dummy_critic_state() -> CriticState:
     return CriticState(
         fighter_tokens=jnp.zeros((MAX_FIGHTERS, 32), dtype=jnp.float32),
         fighter_mask=jnp.ones((MAX_FIGHTERS,), dtype=jnp.bool_),
-        projectile_tokens=jnp.zeros((MAX_PROJECTILES, 14), dtype=jnp.float32),
+        projectile_tokens=jnp.zeros((MAX_PROJECTILES, 19), dtype=jnp.float32),
         projectile_mask=jnp.zeros((MAX_PROJECTILES,), dtype=jnp.bool_),
         zone_tokens=jnp.zeros((MAX_ZONES, 14), dtype=jnp.float32),
         zone_mask=jnp.zeros((MAX_ZONES,), dtype=jnp.bool_),
         pillar_tokens=jnp.zeros((MAX_PILLARS, 10), dtype=jnp.float32),
         pillar_mask=jnp.zeros((MAX_PILLARS,), dtype=jnp.bool_),
-        global_features=jnp.zeros((16,), dtype=jnp.float32),
+        global_features=jnp.zeros((17,), dtype=jnp.float32),
     )
 
 

@@ -22,6 +22,8 @@ from kinetix.sim.config import (
     MAX_PILLARS,
     MAX_PROJECTILES,
     MAX_ZONES,
+    PLINTH_HEIGHT,
+    R_ARENA,
     PROJ_FLAG_FIRESTORM,
     REACTION_DUST_DEVIL,
     REACTION_FIRESTORM,
@@ -130,10 +132,12 @@ def spawn_dynamic_pillar(
     xy: jnp.ndarray,
     owner_id: jnp.ndarray,
     owner_team: jnp.ndarray,
+    plinth_height=PLINTH_HEIGHT,
+    arena_radius=R_ARENA,
 ) -> PillarState:
     """Branchlessly spawn a 1.0m-tall dynamic Earthen Pillar into slots 4..15."""
-    clamped_xy = clamp_to_octagon(xy, margin=DYN_PILLAR_RADIUS + 0.1)
-    z_base = ground_height_at(clamped_xy)
+    clamped_xy = clamp_to_octagon(xy, margin=DYN_PILLAR_RADIUS + 0.1, arena_radius=arena_radius)
+    z_base = ground_height_at(clamped_xy, plinth_height)
     pos3 = jnp.array([clamped_xy[0], clamped_xy[1], z_base], dtype=jnp.float32)
 
     dyn_mask = jnp.arange(MAX_PILLARS) >= STATIC_PILLAR_COUNT
