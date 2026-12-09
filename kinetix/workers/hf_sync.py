@@ -385,6 +385,9 @@ class LocalDirHubBackend:
     ) -> str:
         for op in operations:
             dst = self.root_dir / op.path_in_repo.strip("/")
+            if op.delete:
+                dst.unlink(missing_ok=True)
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(op.content)
         self._commit_counter += 1
@@ -445,9 +448,12 @@ class LeagueRegistryClient:
         *,
         repo_type: str = "model",
         token: str | None = None,
+        namespace: str = "",
     ) -> None:
         self.repo_id = repo_id
         self.repo_type = repo_type
+        ns = namespace.strip("/")
+        self.registry_path = f"{ns}/{self.REGISTRY_PATH}" if ns else self.REGISTRY_PATH
         if backend is not None:
             self.backend: HubBackend = backend
         elif repo_id.startswith("local://"):
@@ -471,7 +477,7 @@ class LeagueRegistryClient:
         tip_sha = self.backend.get_tip_sha(self.repo_id, repo_type=self.repo_type)
         raw = self.backend.read_file_bytes(
             self.repo_id,
-            self.REGISTRY_PATH,
+            self.registry_path,
             revision=tip_sha,
             repo_type=self.repo_type,
         )
@@ -496,7 +502,7 @@ class LeagueRegistryClient:
             try:
                 new_sha = self.backend.commit_files(
                     self.repo_id,
-                    [FileCommitOp(path_in_repo=self.REGISTRY_PATH, content=payload)],
+                    [FileCommitOp(path_in_repo=self.registry_path, content=payload)],
                     commit_message=commit_message,
                     parent_commit=tip_sha,
                     repo_type=self.repo_type,

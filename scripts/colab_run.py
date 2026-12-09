@@ -28,6 +28,7 @@ def build_remote_script(
     extra_args: Sequence[str] = (),
     custom_command: str | None = None,
     repo_url: str = REPO_URL,
+    env_vars: dict[str, str] | None = None,
 ) -> str:
     """Generate a self-contained remote Colab runner script with runtime.unassign()."""
     clone_cmd = ["git", "clone", "--depth", "1"]
@@ -62,6 +63,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import os
 from importlib import metadata, util as importlib_util
 from pathlib import Path
 
@@ -172,6 +174,7 @@ def main() -> int:
             _run(["git", "checkout", "-B", {fetch_branch!r}, "FETCH_HEAD"], cwd=repo_dir)
 
         _install_deps_preserving_jax(repo_dir)
+        os.environ.update({env_vars or {}!r})
 {run_block}
         return 0
     finally:
@@ -275,6 +278,19 @@ def _is_transient_capacity_error(returncode: int, stderr: str, stdout: str) -> b
     return "503" in combined or "service unavailable" in combined or "capacity" in combined
 
 
+def _run_streaming(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+    lines: list[str] = []
+    with subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
+    ) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            lines.append(line)
+        return subprocess.CompletedProcess(cmd, proc.wait(), "".join(lines), "")
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Launch headless Kinetix RL Arena jobs on Google Colab Pro."
@@ -292,6 +308,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Worker mode.",
     )
     parser.add_argument("--hf-repo", type=str, default=None, help="HF Hub artifact repo ID.")
+    parser.add_argument("--env", action="append", default=[], metavar="KEY=VAL")
     parser.add_argument("--max-steps", type=int, default=None, help="Max PPO update steps.")
     parser.add_argument(
         "--wall-clock-minutes",
@@ -319,6 +336,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    remote_env: dict[str, str] = {}
+    for item in args.env:
+        name, sep, value = item.partition("=")
+        if not sep or not name.isidentifier():
+            parser.error("--env requires KEY=VAL with a valid environment variable name")
+        remote_env[name] = value
 
     script_text = build_remote_script(
         mode=args.mode,
@@ -328,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
         wall_clock_minutes=args.wall_clock_minutes,
         extra_args=shlex.split(args.extra_args),
         custom_command=args.command,
+        env_vars=remote_env,
     )
 
     env_vars: dict[str, str] = {}
@@ -356,11 +380,7 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             for attempt in range(args.retries + 1):
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.stdout:
-                    print(proc.stdout, end="")
-                if proc.stderr:
-                    print(proc.stderr, end="", file=sys.stderr)
+                proc = _run_streaming(cmd)
                 if proc.returncode == 0:
                     return 0
                 if attempt < args.retries and _is_transient_capacity_error(

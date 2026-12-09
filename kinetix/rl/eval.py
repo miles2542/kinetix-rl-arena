@@ -24,7 +24,7 @@ from kinetix.rl.networks import (
     init_actor_carry,
     sample_action,
 )
-from kinetix.rl.rollout import OpponentPolicyFn, rollout_to_kxr, sample_element_masks
+from kinetix.rl.rollout import OpponentPolicyFn, rollout_to_kxr, sample_element_masks, sparring_bot_action
 from kinetix.sim.config import (
     ELEM_AIR,
     ELEM_EARTH,
@@ -230,6 +230,8 @@ class BehavioralMetrics:
     median_aim_err_deg: float = 0.0
     sharp_flip_rate: float = 0.0
     airborne_pct: float = 0.0
+    air_z_max: float = 0.0
+    sharp_flip_rate_10hz: float = 0.0
     pillar_block_rate: float = 0.0
     enemy_hit_reaction_count: int = 0
     self_combo_reaction_count: int = 0
@@ -240,6 +242,8 @@ class BehavioralMetrics:
             "median_aim_err_deg": float(self.median_aim_err_deg),
             "sharp_flip_rate": float(self.sharp_flip_rate),
             "airborne_pct": float(self.airborne_pct),
+            "air_z_max": float(self.air_z_max),
+            "sharp_flip_rate_10hz": float(self.sharp_flip_rate_10hz),
             "pillar_block_rate": float(self.pillar_block_rate),
             "enemy_hit_reaction_count": int(self.enemy_hit_reaction_count),
             "self_combo_reaction_count": int(self.self_combo_reaction_count),
@@ -310,6 +314,8 @@ def compute_behavioral_metrics_from_traces(
     ref_ang: np.ndarray | None = None,
     airborne: np.ndarray | None = None,
     nearest_enemy_los: np.ndarray | None = None,
+    pos_z: np.ndarray | None = None,
+    action_repeat: int = 2,
 ) -> BehavioralMetrics:
     """Compute BehavioralMetrics deterministically from batched match trace arrays.
 
@@ -517,12 +523,20 @@ def compute_behavioral_metrics_from_traces(
         errors = np.abs((delta + np.pi) % (2 * np.pi) - np.pi) * (180.0 / np.pi)
         aim_errors = np.take_along_axis(errors, src_slot, axis=2)[aimed_releases]
     sharp_flip_rate = 0.0
+    sharp_flip_rate_10hz = 0.0
     if actions_move is not None:
         moves = np.asarray(actions_move, dtype=np.int32)
         moving_pairs = slot_active[:, 1:] & slot_active[:, :-1] & (moves[:, 1:] > 0) & (moves[:, :-1] > 0)
         vecs = np.asarray(MOVE_VECS)[moves]
         sharp = np.sum(vecs[:, 1:] * vecs[:, :-1], axis=-1) < 0.7071
         sharp_flip_rate = float(np.sum(sharp & moving_pairs) / max(int(moving_pairs.sum()), 1))
+        decision_moves = moves[:, ::action_repeat]
+        decision_active = slot_active[:, ::action_repeat]
+        pairs = decision_active[:, 1:] & decision_active[:, :-1] & (decision_moves[:, 1:] > 0) & (decision_moves[:, :-1] > 0)
+        decision_vecs = np.asarray(MOVE_VECS)[decision_moves]
+        flips = np.sum(decision_vecs[:, 1:] * decision_vecs[:, :-1], axis=-1) < 0.7071
+        sharp_flip_rate_10hz = float(np.sum(flips & pairs) / max(int(pairs.sum()), 1))
+    air_z_max = float(np.max(np.asarray(pos_z)[slot_active])) if pos_z is not None and np.any(slot_active) else 0.0
     airborne_pct = float(np.sum(np.asarray(airborne) & slot_active) / max(int(slot_active.sum()), 1)) if airborne is not None else 0.0
     blocked_count = 0
     if nearest_enemy_los is not None:
@@ -539,6 +553,8 @@ def compute_behavioral_metrics_from_traces(
         hit_rate=hit_rate,
         median_aim_err_deg=float(np.median(aim_errors)) if aim_errors.size else 0.0,
         sharp_flip_rate=sharp_flip_rate,
+        sharp_flip_rate_10hz=sharp_flip_rate_10hz,
+        air_z_max=air_z_max,
         airborne_pct=airborne_pct,
         pillar_block_rate=float(blocked_count / max(int(aimed_releases.sum()), 1)),
         enemy_hit_reaction_count=int(np.sum(scoped_events & (ev_type == EVENT_REACTION) & (ev_dst >= 0))),
@@ -605,6 +621,7 @@ def _build_tick_trace(
         "cast_range_tier": next_st.fighters.cast_range_tier,
         "ref_ang": jax.vmap(compute_reference_bearing)(f)[0],
         "airborne": f.pos[..., 2] > ground + 0.15,
+        "pos_z": f.pos[..., 2],
         "nearest_enemy_los": nearest_los,
         "active_alive": st.fighters.active & st.fighters.alive,
         "verb_mask": amask.verb,
@@ -840,6 +857,72 @@ def _run_batch_rollouts_actor_vs_policy_fn(
         jax.random.PRNGKey(seed),
     )
     return np.asarray(winners, dtype=np.int32)
+
+
+def evaluate_loadout_gate(
+    actor_params: Any,
+    env_cfg: EnvConfig,
+    loadout_masks: tuple[int, ...],
+    *,
+    opponent_fn: OpponentPolicyFn = sparring_bot_action,
+    matches_per_loadout: int = 16,
+    max_ticks: int | None = None,
+    temperature: float = 1.0,
+    key: jax.Array | None = None,
+    net_config: NetworkConfig = NetworkConfig(),
+) -> dict[str, Any]:
+    """Measure actor outcomes and behavior per loadout, balancing team assignments."""
+    if not loadout_masks or any(m < 1 or m > 15 for m in loadout_masks):
+        raise ValueError("loadout_masks must contain masks in 1..15")
+    if matches_per_loadout < 1:
+        raise ValueError("matches_per_loadout must be >= 1")
+    configure_jax_fp32()
+    max_ticks = int(env_cfg.max_ticks) if max_ticks is None else max_ticks
+    key = jax.random.PRNGKey(0) if key is None else key
+    run = _get_actor_vs_policy_fn_jit(
+        net_config, max_ticks, _1V1_ACTIVE_MASK, opponent_fn,
+        return_traces=True, action_repeat=2, eval_temperature=temperature,
+    )
+    all_traces: list[dict[str, np.ndarray]] = []
+    all_outcomes: list[np.ndarray] = []
+    per_loadout: dict[str, Any] = {}
+
+    def summarize(outcomes: np.ndarray, traces: list[dict[str, np.ndarray]]) -> dict[str, Any]:
+        return {
+            "win_rate": float(np.mean(outcomes == 1)),
+            "draw_rate": float(np.mean(outcomes == 0)),
+            "loss_rate": float(np.mean(outcomes == -1)),
+            "matches": int(outcomes.size),
+            "behavioral": compute_behavioral_metrics_from_traces(
+                **_merge_behavioral_traces(traces), max_ticks=max_ticks,
+            ).to_dict(),
+        }
+
+    for mask in loadout_masks:
+        traces = []
+        outcomes = []
+        for team, count in ((0, (matches_per_loadout + 1) // 2), (1, matches_per_loadout // 2)):
+            if count == 0:
+                continue
+            opponent_masks = [loadout_masks[i % len(loadout_masks)] for i in range(count)]
+            elements = jnp.stack([
+                make_element_masks_1v1(mask, opp) if team == 0 else make_element_masks_1v1(opp, mask)
+                for opp in opponent_masks
+            ])
+            key, run_key = jax.random.split(key)
+            winners, trace = run(_extract_actor_params(actor_params), jnp.int32(team), env_cfg, elements, run_key)
+            tr = {k: np.swapaxes(np.asarray(v), 0, 1) for k, v in trace.items()}
+            tr["team_id"] = np.broadcast_to(np.array([0, 0, 1, 1]), (count, MAX_FIGHTERS))
+            tr["element_mask"] = np.asarray(elements)
+            tr["fighter_mask"] = np.broadcast_to(np.arange(MAX_FIGHTERS) == team * 2, (count, MAX_FIGHTERS))
+            traces.append(tr)
+            winners = np.asarray(winners)
+            outcomes.append(np.where(winners == team, 1, np.where(winners < 0, 0, -1)))
+        combined = np.concatenate(outcomes)
+        per_loadout[str(mask)] = summarize(combined, traces)
+        all_outcomes.append(combined)
+        all_traces.extend(traces)
+    return {"overall": summarize(np.concatenate(all_outcomes), all_traces), "per_loadout": per_loadout}
 
 
 def evaluate_specialist_vs_dummy(
@@ -1109,6 +1192,7 @@ def evaluate_vs_anchors(
     seed: int = 0,
     anchor_elos: dict[str, float] | None = None,
     anchor_masks: dict[str, int] | None = None,
+    loadout_masks: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Evaluate actor_params against named anchors (actor PyTrees or OpponentPolicyFn callables)."""
     configure_jax_fp32()
@@ -1136,6 +1220,11 @@ def evaluate_vs_anchors(
         a_seed = seed + idx * 1009
         elem_key = jax.random.PRNGKey(a_seed)
         elem_masks = sample_element_masks(elem_key, matches_per_anchor)
+        if loadout_masks is not None:
+            if not loadout_masks or any(m < 1 or m > 15 for m in loadout_masks):
+                raise ValueError("loadout_masks must contain masks in 1..15")
+            choices = jax.random.choice(elem_key, jnp.asarray(loadout_masks), (matches_per_anchor, MAX_FIGHTERS))
+            elem_masks = (choices[..., None] & (1 << jnp.arange(4))) != 0
         is_fn = callable(anchor)
 
         scores: list[float] = []

@@ -86,16 +86,23 @@ def _install_deps_preserving_jax(repo_dir: Path, env: dict[str, str]) -> None:
                 env=env,
             )
 
-        if importlib_util.find_spec("flax") is None:
+        flax_ok = (
+            importlib_util.find_spec("flax") is not None
+            and subprocess.run(
+                [sys.executable, "-c", "import flax.linen; from flax.core.tracers import current_trace; current_trace()"],
+                capture_output=True, text=True, env=env,
+            ).returncode == 0
+        )
+        if not flax_ok:
             try:
                 _run(
-                    [sys.executable, "-m", "pip", "install", "-q", *constraint_args, "flax"],
+                    [sys.executable, "-m", "pip", "install", "-q", "-U", *constraint_args, "flax"],
                     cwd=repo_dir,
                     env=env,
                 )
             except subprocess.CalledProcessError:
                 _run(
-                    [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "flax"],
+                    [sys.executable, "-m", "pip", "install", "-q", "-U", "--no-deps", "flax"],
                     cwd=repo_dir,
                     env=env,
                 )
@@ -130,7 +137,7 @@ def main() -> int:
 
     mode = env.get("KINETIX_MODE", "joint").strip() or "joint"
     wall_clock = env.get("KINETIX_WALL_CLOCK_MINUTES", DEFAULT_WALL_CLOCK_MINS).strip()
-    hf_repo = env.get("KINETIX_HF_REPO", "").strip()
+    hf_repo = env.get("KINETIX_HF_REPO", "").strip() or "local:///kaggle/working/kinetix_registry"
     extra_args = shlex.split(env.get("KINETIX_EXTRA_ARGS", ""))
 
     worker_cmd = [
@@ -141,6 +148,8 @@ def main() -> int:
         mode,
         "--wall-clock-minutes",
         wall_clock,
+        "--work-dir",
+        "/kaggle/working/output",
     ]
     if hf_repo:
         worker_cmd.extend(["--hf-repo", hf_repo])

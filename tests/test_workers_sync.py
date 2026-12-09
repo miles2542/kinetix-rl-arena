@@ -30,6 +30,127 @@ from scripts import colab_run  # noqa: E402
 REPO_ID = "miles2542/kinetix-rl-arena-artifacts"
 
 
+def test_registry_namespace_and_local_delete(tmp_path):
+    from kinetix.workers.hf_sync import LocalDirHubBackend
+    from kinetix.workers.train_worker import _hub_path
+
+    backend = LocalDirHubBackend(tmp_path)
+    root = LeagueRegistryClient("test", backend=backend)
+    a = LeagueRegistryClient("test", backend=backend, namespace="/training/a/")
+    b = LeagueRegistryClient("test", backend=backend, namespace="training/b")
+    a.register_snapshot("first", {"mode": "joint"})
+    assert set(a.load_registry()[0]["snapshots"]) == {"first"}
+    assert b.load_registry()[0]["snapshots"] == root.load_registry()[0]["snapshots"] == {}
+    assert (tmp_path / "training/a/league_registry.json").is_file()
+    assert _hub_path("/training/a/", "snapshots/x") == "training/a/snapshots/x"
+    assert _hub_path("", "snapshots/x") == "snapshots/x"
+    for _ in range(2):
+        backend.commit_files("test", [FileCommitOp(a.registry_path, delete=True)],
+                             commit_message="Delete test registry", parent_commit=backend.get_tip_sha("test"))
+    assert not (tmp_path / a.registry_path).exists()
+
+
+@pytest.mark.parametrize("actor_only,remote", [(False, False), (True, False), (False, True), (True, True)])
+def test_init_checkpoint_preserves_fresh_optimizer(tmp_path, actor_only, remote):
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from kinetix.rl.checkpoint import save_actor_weights, save_checkpoint
+    from kinetix.rl.networks import RLParams
+    from kinetix.rl.ppo import TrainState
+    from kinetix.workers.train_worker import _try_resume_train_state
+
+    source = tmp_path / "source"
+    source_params = RLParams(actor={"w": jnp.array([3.0])}, critic={"w": jnp.array([4.0])})
+    if actor_only:
+        save_actor_weights(source / "actor.msgpack", source_params.actor)
+    else:
+        save_checkpoint(source, source_params, opt_state={"incompatible": jnp.array([1, 2])}, step=99)
+    registry = LeagueRegistryClient(f"local://{tmp_path / 'hub'}", namespace="training") if remote else None
+    init_path = str(source)
+    if registry:
+        registry.upload_artifact_bundle(source, "training/seed", commit_message="Upload seed")
+        init_path = "hf:training/seed"
+    args = parse_args(["--fresh", "--init-checkpoint", init_path, "--hf-prefix", "training", "--work-dir", str(tmp_path)])
+    fresh = TrainState(params=RLParams(actor={"w": jnp.array([0.0])}, critic={"w": jnp.array([0.0])}),
+                       opt_state=(jnp.array(0), {"moment": jnp.array([0.0])}), step=jnp.int32(0))
+    loaded, _ = _try_resume_train_state(args, fresh, registry, tmp_path / "latest", "joint")
+    assert int(loaded.step) == 0
+    assert loaded.opt_state is fresh.opt_state
+    np.testing.assert_array_equal(loaded.params.actor["w"], [3.0])
+    np.testing.assert_array_equal(loaded.params.critic["w"], [0.0] if actor_only else [4.0])
+    assert all(np.isfinite(x).all() for x in jax.tree.leaves(loaded.params))
+    args.fresh = False
+    loaded, _ = _try_resume_train_state(args, fresh, registry, tmp_path / "latest", "joint")
+    assert int(loaded.step) == 0
+    assert loaded.opt_state is fresh.opt_state
+
+
+def test_colab_environment_and_streaming(monkeypatch, capsys):
+    import io
+
+    script = colab_run.build_remote_script(env_vars={"KINETIX_COMPUTE_DTYPE": "bfloat16", "KINETIX_OPPONENT_REFRESH_INTERVAL": "32"})
+    ast.parse(script)
+    assert "os.environ.update({'KINETIX_COMPUTE_DTYPE': 'bfloat16'" in script
+    class Process:
+        stdout = io.StringIO("progress\nfinished\n")
+        def __enter__(self):
+            return self
+        def __exit__(self, *_):
+            pass
+        def wait(self):
+            assert "progress" in capsys.readouterr().out
+            return 0
+    monkeypatch.setattr(colab_run.subprocess, "Popen", lambda *a, **kw: Process())
+    result = colab_run._run_streaming(["colab", "run"])
+    assert result.stdout == "progress\nfinished\n"
+    assert result.returncode == 0
+
+
+def test_subset_eval_wires_gates_replays_and_namespaced_report(tmp_path, monkeypatch):
+    import jax.numpy as jnp
+    from kinetix.rl import eval as evaluator
+    from kinetix.rl.networks import RLParams
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "eval", "--loadout-subset", "single", "--hf-prefix", "training",
+                       "--work-dir", str(tmp_path), "--eval-max-ticks", "4"])
+    registry = LeagueRegistryClient(f"local://{tmp_path / 'hub'}", namespace=args.hf_prefix)
+    monkeypatch.setattr(worker, "_load_eval_params", lambda *_: RLParams(actor={}, critic={}))
+    monkeypatch.setattr(worker, "_load_specialist_anchors_from_registry", lambda *_: ({}, {}))
+    monkeypatch.setattr(worker, "_device_summary", lambda *_: {})
+    def round_robin(*_, **__):
+        pytest.fail("Subset evaluation must skip full round robin")
+    monkeypatch.setattr(evaluator, "evaluate_15x15_round_robin", round_robin)
+    calls = []
+    def gate(actor, cfg, masks, **kwargs):
+        assert masks == (1, 2, 4, 8)
+        calls.append(kwargs["temperature"])
+        item = {"matches": 4, "win_rate": 0.5, "draw_rate": 0.25, "loss_rate": 0.25,
+                "behavioral": {"air_z_max": 1.0, "sharp_flip_rate_10hz": 0.1}}
+        return {"overall": item, "per_loadout": {str(m): item for m in masks}}
+    monkeypatch.setattr(evaluator, "evaluate_loadout_gate", gate)
+    def anchors(*_, **kwargs):
+        assert kwargs["loadout_masks"] == (1, 2, 4, 8)
+        return {}
+    monkeypatch.setattr(evaluator, "evaluate_vs_anchors", anchors)
+    def curate(params, specs, **kwargs):
+        assert len(specs) == kwargs["top_k"] == 8
+        for spec in specs:
+            assert bool(jnp.all(jnp.sum(spec["element_masks"], axis=-1) == 1))
+        assert sum("policy_fn" in s for s in specs) == 4
+        assert sum("actor_params" in s for s in specs) == 4
+        (kwargs["output_dir"] / "test.kxr").write_bytes(b"test")
+        return []
+    monkeypatch.setattr(evaluator, "curate_top_drama_replays", curate)
+    assert worker._run_eval_mode(args, None, registry) == 0
+    assert calls == [1.0, 0.0]
+    report = json.loads((tmp_path / "eval_report.json").read_text())
+    assert "loadout_gate_stochastic" in report and "loadout_gate_greedy" in report
+    assert (tmp_path / "hub/training/eval_reports/latest/eval_report.json").exists()
+    assert list((tmp_path / "hub/training/replays").rglob("*.kxr"))
+
+
 @pytest.mark.parametrize("stage,ticks", [("stage0", 600), ("stage1", 1200), ("stage2", 1800)])
 def test_eval_tick_limit_defaults_to_curriculum(stage, ticks):
     from kinetix.sim.config import curriculum_env_config

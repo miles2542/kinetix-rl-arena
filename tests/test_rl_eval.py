@@ -151,6 +151,64 @@ def test_behavioral_shot_and_movement_metrics():
     assert empty.hit_rate == empty.airborne_pct == empty.sharp_flip_rate == 0.0
 
 
+def test_height_and_decision_flip_metrics_ignore_invalid_slots():
+    tr = _make_empty_traces(1, 6)
+    tr["active_alive"][:] = False
+    tr["active_alive"][:, :, 0] = True
+    tr["actions_move"] = np.ones((1, 6, 4), dtype=np.int32)
+    tr["actions_move"][0, :, 0] = [1, 1, 5, 5, 1, 1]
+    tr["pos_z"] = np.full((1, 6, 4), 99.0)
+    tr["pos_z"][0, :, 0] = [0, 1, 2, 3, 4, 100]
+    tr["valid_tick"][0, -1] = False
+    metrics = compute_behavioral_metrics_from_traces(**tr)
+    assert metrics.air_z_max == 4.0
+    assert metrics.sharp_flip_rate == 0.5
+    assert metrics.sharp_flip_rate_10hz == 1.0
+    assert metrics.to_dict()["air_z_max"] == 4.0
+    short = _make_empty_traces(1, 1)
+    short["actions_move"] = np.ones((1, 1, 4), dtype=np.int32)
+    assert compute_behavioral_metrics_from_traces(**short).sharp_flip_rate_10hz == 0.0
+    tr["valid_tick"][:] = False
+    assert compute_behavioral_metrics_from_traces(**tr).air_z_max == 0.0
+
+
+def test_loadout_gate_real_rollouts_are_serializable():
+    from kinetix.rl.eval import evaluate_loadout_gate
+    from kinetix.sim.config import curriculum_env_config
+
+    net = NetworkConfig(d_model=16, num_heads=2, num_attn_layers=1, gru_hidden=16)
+    params = init_rl_params(jax.random.PRNGKey(22), net)
+    report = evaluate_loadout_gate(
+        params.actor, curriculum_env_config("stage0"), (1, 8), net_config=net,
+        matches_per_loadout=3, max_ticks=4, temperature=0.0,
+    )
+    assert set(report["per_loadout"]) == {"1", "8"}
+    assert report["overall"]["matches"] == 6
+    for result in [report["overall"], *report["per_loadout"].values()]:
+        assert result["win_rate"] + result["draw_rate"] + result["loss_rate"] == pytest.approx(1)
+        assert result["behavioral"]["num_matches"] == result["matches"]
+        assert result["behavioral"]["air_z_max"] >= 0
+        assert 0 <= result["behavioral"]["sharp_flip_rate_10hz"] <= 1
+    json.dumps(report, allow_nan=False)
+
+
+def test_anchor_eval_samples_only_selected_loadouts(monkeypatch):
+    from kinetix.rl import eval as evaluator
+
+    seen = []
+    def run(actor, opponent, elements, *, actor_team, **kwargs):
+        masks = np.sum(np.asarray(elements) * (1 << np.arange(4)), axis=-1)
+        assert np.isin(masks, [1, 2, 4, 8]).all()
+        seen.append(actor_team)
+        return np.full(len(elements), actor_team)
+    monkeypatch.setattr(evaluator, "_run_batch_rollouts_actor_vs_policy_fn", run)
+    report = evaluate_vs_anchors({}, {"bot": dummy_bot_action}, matches_per_anchor=5,
+                                 loadout_masks=(1, 2, 4, 8), max_ticks=4)
+    assert seen == [0, 1]
+    assert report["overall_win_rate"] == 1.0
+    assert report["total_matches"] == 5
+
+
 def test_aim_metrics_exclude_unaimed_and_self_targeted_casts():
     from kinetix.sim.config import VERB_AIR_2, VERB_EARTH_3
 

@@ -42,6 +42,16 @@ VALID_MODES = ("specialist", "joint", "exploiter", "eval", "smoke")
 VALID_BALANCE_MODES = ("competitive", "unbound_avatar")
 
 
+def _hub_path(prefix: str, rel: str) -> str:
+    prefix = prefix.strip("/")
+    return f"{prefix}/{rel}" if prefix else rel
+
+
+def _active_loadout_masks(args: argparse.Namespace) -> tuple[int, ...]:
+    return {"single": (1, 2, 4, 8), "single_dual": (1, 2, 4, 8, 3, 5, 6, 9, 10, 12),
+            "all": tuple(range(1, 16))}[args.loadout_subset]
+
+
 def _specialist_mask_type(value: str) -> int:
     ival = int(value)
     if not 1 <= ival <= 15:
@@ -81,6 +91,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=30.0,
         help="Total wall-clock budget in minutes (exits with safety margin before limit).",
     )
+    parser.add_argument("--hf-prefix", default="", help="Hub namespace for registry and output artifacts.")
+    parser.add_argument("--init-checkpoint", default=None,
+                        help="Initialize fresh weights from a local directory or hf:<exact Hub subpath>.")
+    parser.add_argument("--export-gate-replays", action="store_true",
+                        help="Export sparring and self-play replays across the active loadout subset.")
+    parser.add_argument("--full-round-robin", action="store_true",
+                        help="Run the full 15x15 tournament even with a restricted loadout subset.")
     parser.add_argument(
         "--hf-repo",
         type=str,
@@ -479,6 +496,28 @@ def _try_resume_train_state(
     local_latest_dir: Path,
     mode_key: str,
 ) -> tuple[TrainState, dict[str, Any] | None]:
+    init_checkpoint = getattr(args, "init_checkpoint", None)
+    explicit_resume = args.checkpoint_dir is not None and (args.checkpoint_dir / "params.msgpack").exists()
+    if getattr(args, "fresh", False) or (init_checkpoint and not explicit_resume):
+        if init_checkpoint:
+            if init_checkpoint.startswith("hf:"):
+                if registry is None:
+                    raise ValueError("hf: initialization requires --hf-repo")
+                remote = init_checkpoint[3:].strip("/")
+                init_dir = args.work_dir / "init_checkpoint"
+                if not _download_checkpoint_from_registry(registry, remote, init_dir):
+                    actor_path = _download_actor_from_registry(registry, remote, init_dir)
+                    if actor_path is None:
+                        raise FileNotFoundError(f"No initialization weights at {remote}")
+                    params = RLParams(actor=load_actor_weights(actor_path, train_state.params.actor), critic=train_state.params.critic)
+                else:
+                    params = load_checkpoint(init_dir, train_state.params).params
+            else:
+                params = _load_params_from_local_dir(Path(init_checkpoint), train_state.params)
+                if params is None:
+                    raise FileNotFoundError(f"No initialization weights at {init_checkpoint}")
+            train_state = TrainState(params=params, opt_state=train_state.opt_state, step=jnp.int32(0))
+        return train_state, registry.load_registry()[0] if registry is not None else None
     if args.checkpoint_dir is not None and (args.checkpoint_dir / "params.msgpack").exists():
         ckpt = load_checkpoint(
             args.checkpoint_dir,
@@ -511,7 +550,7 @@ def _try_resume_train_state(
         return train_state, None
 
     reg, _ = registry.load_registry()
-    if _download_checkpoint_from_registry(registry, f"checkpoints/latest/{mode_key}", local_latest_dir):
+    if _download_checkpoint_from_registry(registry, _hub_path(args.hf_prefix, f"checkpoints/latest/{mode_key}"), local_latest_dir):
         ckpt = load_checkpoint(
             local_latest_dir,
             train_state.params,
@@ -802,7 +841,7 @@ def _run_smoke(
             json.dumps({"smoke_id": smoke_id, "mode": args.mode}, indent=2),
             encoding="utf-8",
         )
-        smoke_remote_prefix = f"smoke/{smoke_id}"
+        smoke_remote_prefix = _hub_path(args.hf_prefix, f"smoke/{smoke_id}")
         registry.upload_artifact_bundle(
             bundle_dir,
             smoke_remote_prefix,
@@ -910,12 +949,9 @@ def _run_league_train(
 
     mode_key = _mode_key(args.mode, args.specialist_mask)
     local_latest_dir = args.work_dir / "checkpoints" / "latest" / mode_key
-    if args.fresh:
-        reg_data = registry.load_registry()[0] if registry is not None else None
-    else:
-        train_state, reg_data = _try_resume_train_state(
-            args, train_state, registry, local_latest_dir, mode_key
-        )
+    train_state, reg_data = _try_resume_train_state(
+        args, train_state, registry, local_latest_dir, mode_key
+    )
     if args.bc_warmstart_steps > 0 and int(train_state.step) == 0:
         from kinetix.rl.bc import bc_warmstart_actor
 
@@ -1248,7 +1284,7 @@ def _run_league_train(
             if registry is not None:
                 registry.upload_artifact_bundle(
                     local_latest_dir,
-                    f"checkpoints/latest/{mode_key}",
+                    _hub_path(args.hf_prefix, f"checkpoints/latest/{mode_key}"),
                     commit_message=f"Checkpoint {mode_key} step {int(host_state.step)}",
                 )
             last_ckpt_time = time.monotonic()
@@ -1379,10 +1415,10 @@ def _run_league_train(
             )
 
     if registry is not None:
-        remote_prefix = f"snapshots/{snap_id}"
+        remote_prefix = _hub_path(args.hf_prefix, f"snapshots/{snap_id}")
         registry.upload_artifact_bundle(
             local_latest_dir,
-            f"checkpoints/latest/{mode_key}",
+            _hub_path(args.hf_prefix, f"checkpoints/latest/{mode_key}"),
             commit_message=f"Update latest checkpoint {mode_key} step {final_step}",
         )
         registry.upload_artifact_bundle(
@@ -1521,7 +1557,7 @@ def _run_inline_league_eval(
             matches_per_anchor=8,
             max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
-            anchor_masks=spec_masks,
+            anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
         )
         value_loss = float(jnp.mean(last_metrics.get("value_loss", jnp.float32(0.0))))
         entropy = float(jnp.mean(last_metrics.get("entropy", jnp.float32(0.0))))
@@ -1537,7 +1573,7 @@ def _run_inline_league_eval(
             payload["greedy"] = evaluate_vs_anchors(
                 actor_params, anchors, net_config=net_config, env_config=env_config,
                 matches_per_anchor=8, max_ticks=_resolve_eval_max_ticks(args, env_config),
-                seed=args.seed + step_num, anchor_masks=spec_masks, eval_temperature=0.0,
+                seed=args.seed + step_num, anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args), eval_temperature=0.0,
             )
         _emit_json("joint_eval", **payload)
         if output_path is not None:
@@ -1665,7 +1701,7 @@ def _load_eval_params(
         if eval_mode != "any" and not args.snapshot_id:
             latest_cache = eval_cache / f"latest_{eval_mode}"
             if _download_checkpoint_from_registry(
-                registry, f"checkpoints/latest/{eval_mode}", latest_cache
+                registry, _hub_path(args.hf_prefix, f"checkpoints/latest/{eval_mode}"), latest_cache
             ):
                 return load_checkpoint(latest_cache, template).params
 
@@ -1689,6 +1725,7 @@ def _run_eval_mode(
     from kinetix.rl.eval import (
         curate_top_drama_replays,
         evaluate_15x15_round_robin,
+        evaluate_loadout_gate,
         evaluate_vs_anchors,
     )
     from kinetix.sim.env import make_element_masks_1v1
@@ -1698,6 +1735,8 @@ def _run_eval_mode(
     env_config = curriculum_env_config(args.curriculum_stage, balance_mode=_resolve_balance_mode(args.balance_mode))
     rl_params = _load_eval_params(args, net_config, registry)
 
+    loadout_masks = _active_loadout_masks(args)
+    full_round_robin = args.loadout_subset == "all" or args.full_round_robin
     eval_result = evaluate_15x15_round_robin(
         rl_params.actor,
         net_config=net_config,
@@ -1705,7 +1744,7 @@ def _run_eval_mode(
         matches_per_pair=args.eval_matches_per_pair,
         max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
-    )
+    ) if full_round_robin else None
     anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
     spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
         args, net_config, registry
@@ -1719,21 +1758,33 @@ def _run_eval_mode(
         matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
         max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
-        anchor_masks=spec_masks,
+        anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
     )
 
-    eval_dict = eval_result.to_dict()
+    eval_dict = eval_result.to_dict() if eval_result is not None else {}
+    for label, temperature in (("stochastic", 1.0), ("greedy", 0.0)):
+        gate = evaluate_loadout_gate(
+            rl_params.actor, env_config, loadout_masks, net_config=net_config,
+            matches_per_loadout=max(4, args.eval_matches_per_pair * 4),
+            max_ticks=_resolve_eval_max_ticks(args, env_config), temperature=temperature,
+            key=jax.random.PRNGKey(args.seed),
+        )
+        eval_dict[f"loadout_gate_{label}"] = gate
+        print(f"Loadout gate ({label}): mask  matches  win     draw    loss    z_max   flip_10hz")
+        for mask, result in gate["per_loadout"].items():
+            behavior = result["behavioral"]
+            print(f"{mask:>5}  {result['matches']:>7}  {result['win_rate']:.3f}   {result['draw_rate']:.3f}   {result['loss_rate']:.3f}   {behavior['air_z_max']:.3f}   {behavior['sharp_flip_rate_10hz']:.3f}")
     eval_dict["anchor_eval"] = anchor_report
     if args.eval_greedy:
         greedy = evaluate_15x15_round_robin(
             rl_params.actor, net_config=net_config, env_config=env_config,
             matches_per_pair=args.eval_matches_per_pair, max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed, eval_temperature=0.0,
-        ).to_dict()
+        ).to_dict() if full_round_robin else {}
         greedy["anchor_eval"] = evaluate_vs_anchors(
             rl_params.actor, anchors, net_config=net_config, env_config=env_config,
             matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
-            max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed, anchor_masks=spec_masks,
+            max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed, anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
             eval_temperature=0.0,
         )
         eval_dict["greedy"] = greedy
@@ -1789,10 +1840,20 @@ def _run_eval_mode(
             "element_masks": make_element_masks_1v1(15, 1),
         },
     ]
+    if args.export_gate_replays or args.loadout_subset != "all":
+        opponent_specs = []
+        for i, mask in enumerate(loadout_masks):
+            opponent = loadout_masks[(i + 1) % len(loadout_masks)]
+            for kind, policy in (("sparring", {"policy_fn": sparring_bot_action}),
+                                 ("self_play", {"actor_params": rl_params.actor})):
+                opponent_specs.append({
+                    "label": f"{kind}_{mask}_vs_{opponent}", **policy,
+                    "element_masks": make_element_masks_1v1(mask, opponent),
+                })
     curated = curate_top_drama_replays(
         rl_params,
         opponent_specs,
-        top_k=5,
+        top_k=len(opponent_specs) if args.export_gate_replays or args.loadout_subset != "all" else 5,
         net_config=net_config,
         env_config=env_config,
         max_ticks=_resolve_eval_max_ticks(args, env_config),
@@ -1804,7 +1865,7 @@ def _run_eval_mode(
         if any(replays_dir.iterdir()):
             registry.upload_artifact_bundle(
                 replays_dir,
-                f"replays/eval_{int(time.time())}",
+                _hub_path(args.hf_prefix, f"replays/eval_{int(time.time())}"),
                 commit_message="Upload curated high-drama .kxr replays",
             )
         report_dir = args.work_dir / "eval_report_bundle"
@@ -1815,13 +1876,13 @@ def _run_eval_mode(
         report_sub = args.snapshot_id or "latest"
         registry.upload_artifact_bundle(
             report_dir,
-            f"eval_reports/{report_sub}",
+            _hub_path(args.hf_prefix, f"eval_reports/{report_sub}"),
             commit_message=f"Upload eval_report.json for {report_sub}",
         )
         registry.record_eval_report(eval_dict)
 
     elapsed = time.monotonic() - t0
-    mean_win_rate = float(np.mean(eval_result.win_matrix))
+    mean_win_rate = float(np.mean(eval_result.win_matrix)) if eval_result is not None else eval_dict["loadout_gate_stochastic"]["overall"]["win_rate"]
     _emit_json(
         "worker_summary",
         mode="eval",
@@ -1846,7 +1907,7 @@ def main(argv: list[str] | None = None) -> int:
 
     hf_token = os.environ.get("HF_TOKEN") or None
     registry = (
-        LeagueRegistryClient(args.hf_repo, token=hf_token)
+        LeagueRegistryClient(args.hf_repo, token=hf_token, namespace=args.hf_prefix)
         if args.hf_repo
         else None
     )
