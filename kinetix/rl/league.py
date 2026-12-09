@@ -21,6 +21,7 @@ from kinetix.rl.networks import (
 )
 from kinetix.rl.ppo import PPOConfig, TrainState, _ppo_update_epochs
 from kinetix.rl.rollout import (
+    step_macro,
     RolloutBatch,
     RolloutCarry,
     Transition,
@@ -554,6 +555,7 @@ def collect_league_rollout(
     loadout_probs: jnp.ndarray,
     *,
     rollout_len: int,
+    action_repeat: int = 2,
     net_config: NetworkConfig,
     env_config: EnvConfig,
     active_mask: jnp.ndarray | None = None,
@@ -600,7 +602,10 @@ def collect_league_rollout(
         key_k: jnp.ndarray,
     ) -> tuple[Any, jnp.ndarray]:
         out_k = actor.apply(p_k, obs_k, carry_k, prev_done_k)
-        act_k, _, _ = sample_action(key_k, out_k.logits, amask_k)
+        act_k, _, _ = sample_action(
+            key_k, out_k.logits, amask_k,
+            actor=actor, params=p_k, policy_h=out_k.policy_h,
+        )
         return act_k, out_k.carry
 
     def _scan_step(
@@ -613,7 +618,7 @@ def collect_league_rollout(
         k_act, k_opp, k_rst, k_elem, k_team, k_next = jax.random.split(c.rng_key, 6)
 
         obs = jax.vmap(build_actor_observation, in_axes=(0, None))(c.env_state, env_config)
-        cstate = jax.vmap(build_critic_state, in_axes=(0, None))(c.env_state, env_config)
+        cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(c.env_state, env_config, c.learner_team)
         amask = jax.vmap(get_action_mask)(c.env_state)
 
         prev_done_s = jnp.broadcast_to(c.prev_done[:, None], (num_envs, slots_per_team))
@@ -625,7 +630,10 @@ def collect_league_rollout(
         learner_out = actor.apply(
             learner_params.actor, learner_obs, learner_a_carry, prev_done_s
         )
-        learner_act_s, learner_lp_s, _ = sample_action(k_act, learner_out.logits, learner_amask)
+        learner_act_s, learner_lp_s, _ = sample_action(
+            k_act, learner_out.logits, learner_amask,
+            actor=actor, params=learner_params.actor, policy_h=learner_out.policy_h,
+        )
 
         values, new_critic_carry = critic.apply(
             learner_params.critic, cstate, c.critic_carry, c.prev_done
@@ -681,7 +689,7 @@ def collect_league_rollout(
         is_learner_slot = c.env_state.fighters.team == c.learner_team[:, None]
 
         next_state, rewards, done, _info = jax.vmap(
-            lambda s, a, cfg: step(s, a, cfg, record_events=False), in_axes=(0, 0, None)
+            lambda s, a, cfg: step_macro(s, a, cfg, action_repeat=action_repeat, record_events=False), in_axes=(0, 0, None)
         )(c.env_state, action, env_config)
 
         slot_alive = c.env_state.fighters.active & c.env_state.fighters.alive
@@ -777,7 +785,7 @@ def collect_league_rollout(
         length=rollout_len,
     )
 
-    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None))(final_carry.env_state, env_config)
+    last_cstate = jax.vmap(build_critic_state, in_axes=(0, None, 0))(final_carry.env_state, env_config, final_carry.learner_team)
     last_values, _ = critic.apply(
         learner_params.critic,
         last_cstate,
@@ -830,6 +838,7 @@ def make_sharded_league_train_step(
             self_play_mask,
             loadout_probs,
             rollout_len=ppo_config.rollout_len,
+            action_repeat=ppo_config.action_repeat,
             net_config=net_config,
             env_config=env_config,
             active_mask=active_mask,

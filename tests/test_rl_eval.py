@@ -45,6 +45,20 @@ from kinetix.sim.config import (
 )
 
 
+def test_eval_macro_steps_keep_two_physics_traces():
+    import jax.numpy as jnp
+    from kinetix.rl.eval import _run_batch_rollouts_actor_vs_actor
+    from kinetix.sim.config import default_config
+    from kinetix.sim.env import make_element_masks_1v1
+
+    cfg = NetworkConfig(d_model=24, num_heads=2, num_attn_layers=1, gru_hidden=32)
+    params = init_rl_params(jax.random.PRNGKey(950), cfg)
+    _, traces = _run_batch_rollouts_actor_vs_actor(params.actor, params.actor, make_element_masks_1v1(1, 2)[None, ...], net_config=cfg, env_config=default_config()._replace(max_ticks=jnp.int32(3)), max_ticks=4, seed=951, action_repeat=2)
+    np.testing.assert_array_equal(traces["valid_tick"], [[True, True, True, False]])
+    assert traces["actions_verb"].shape == (1, 4, 4)
+    np.testing.assert_array_equal(traces["actions_verb"][:, 1::2], np.zeros((1, 2, 4), dtype=np.int32))
+
+
 def test_solve_nash_rock_paper_scissors():
     rps = np.array(
         [

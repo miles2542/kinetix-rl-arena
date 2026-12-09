@@ -724,12 +724,12 @@ class TestTrainWorkerEndToEnd:
         from kinetix.workers import train_worker
 
         args_joint = parse_args(["--mode", "joint"])
-        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="tpu") == (512, 32, 2, 4, 4)
-        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="gpu") == (256, 32, 2, 4, 4)
-        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="cpu") == (64, 16, 4, 4, 4)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="tpu") == (512, 64, 2, 4, 4)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="gpu") == (256, 64, 2, 4, 4)
+        assert train_worker._resolve_runtime_hyperparams(args_joint, is_smoke=False, backend="cpu") == (64, 32, 4, 4, 4)
 
         args_exp = parse_args(["--mode", "exploiter"])
-        assert train_worker._resolve_runtime_hyperparams(args_exp, is_smoke=False, backend="tpu") == (512, 32, 2, 4, 1)
+        assert train_worker._resolve_runtime_hyperparams(args_exp, is_smoke=False, backend="tpu") == (512, 64, 2, 4, 1)
 
         monkeypatch.setenv("KINETIX_ENVS_PER_DEVICE", "128")
         monkeypatch.setenv("KINETIX_ROLLOUT_LEN", "24")

@@ -13,7 +13,7 @@ import jax
 import jax.numpy as jnp
 
 CHECKPOINT_FORMAT_VERSION: int = 1
-ARCH_VERSION: int = 2
+ARCH_VERSION: int = 3
 
 
 def configure_jax_fp32() -> None:

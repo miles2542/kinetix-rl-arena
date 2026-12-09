@@ -345,13 +345,13 @@ def _resolve_runtime_hyperparams(
     """Resolve (envs_per_dev, rollout_len, num_epochs, num_minibatches, active_blocks)."""
     be = jax.default_backend() if backend is None else backend
     if is_smoke:
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 1, 2
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 32, 1, 2
     elif be == "tpu":
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 512, 32, 2, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 512, 64, 2, 4
     elif be == "gpu":
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 256, 32, 2, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 256, 64, 2, 4
     else:
-        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 16, 4, 4
+        hw_envs, hw_rollout, hw_epochs, hw_mb = 64, 32, 4, 4
 
     env_envs = os.environ.get("KINETIX_ENVS_PER_DEVICE", "").strip()
     if env_envs:

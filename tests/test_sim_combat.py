@@ -212,7 +212,27 @@ def test_engagement_shaping_is_potential_delta_and_stops_at_terminal():
     np.testing.assert_array_equal(reward, jnp.zeros(4))
 
 
-def _act(v0=0, v2=0, m0=0, m2=0, a0=0, a2=32, t0=1, t2=1) -> Action:
+def test_target_relative_polar_aim_covers_world_bearings():
+    from kinetix.sim.config import NUM_AIM, POLAR_AIM_OFFSETS_RAD, angle_to_polar_aim_bin
+    from kinetix.sim.obs import compute_reference_bearing
+
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(910), make_element_masks_1v1(1, 2), config=cfg)
+    ref, _, _ = compute_reference_bearing(state.fighters)
+    bins = jnp.arange(NUM_AIM, dtype=jnp.int32)
+    actions = Action(jnp.zeros((NUM_AIM, 4), dtype=jnp.int32), jnp.broadcast_to(bins[:, None], (NUM_AIM, 4)), jnp.zeros((NUM_AIM, 4), dtype=jnp.int32), jnp.zeros((NUM_AIM, 4), dtype=jnp.int32))
+    states, _, _, _ = jax.jit(jax.vmap(lambda a: step(state, a, cfg)))(actions)
+    expected = jnp.mod(ref[None, :] + POLAR_AIM_OFFSETS_RAD[:, None], 2 * jnp.pi)
+    np.testing.assert_allclose(states.fighters.aim[:, [0, 2]], expected[:, [0, 2]], atol=1e-6)
+    np.testing.assert_allclose(states.fighters.aim[16, [0, 2]], jnp.mod(ref[jnp.array([0, 2])], 2 * jnp.pi), atol=1e-6)
+    assert states.fighters.aim.dtype == jnp.float32
+    assert bool(jnp.all((states.fighters.aim >= 0) & (states.fighters.aim < 2 * jnp.pi)))
+    assert float(POLAR_AIM_OFFSETS_RAD[-1] - POLAR_AIM_OFFSETS_RAD[0]) == pytest.approx(2 * np.pi)
+    recovered = angle_to_polar_aim_bin(expected[:, 0], ref[0])
+    np.testing.assert_allclose(jnp.cos(POLAR_AIM_OFFSETS_RAD[recovered]), jnp.cos(POLAR_AIM_OFFSETS_RAD), atol=1e-6)
+
+
+def _act(v0=0, v2=0, m0=0, m2=0, a0=16, a2=16, t0=1, t2=1) -> Action:
     return Action(
         move=jnp.array([m0, 0, m2, 0], dtype=jnp.int32),
         aim=jnp.array([a0, 0, a2, 0], dtype=jnp.int32),
@@ -290,7 +310,7 @@ def test_element_flavored_dashes_and_guards():
             jnp.float32(16.0), jnp.float32(4.0), jnp.int16(15), jnp.uint8(0),
         )
     )
-    s_parry, _, _, _ = step(s_parry, _act(v0=VERB_GUARD_OR_CANCEL, a0=0), cfg)
+    s_parry, _, _, _ = step(s_parry, _act(v0=VERB_GUARD_OR_CANCEL, a0=16), cfg)
     assert int(s_parry.projectiles.team[0]) == 0
     assert bool(int(s_parry.projectiles.flags[0]) & PROJ_FLAG_REFLECTED)
     assert float(s_parry.projectiles.vel[0, 0]) > 0.0
@@ -338,7 +358,7 @@ def test_all_12_signature_abilities_execute():
             )
         )
         assert bool(get_action_mask(state).verb[0, verb]), f"Verb {verb} should be unmasked for Avatar"
-        state, _, _, _ = step(state, _act(v0=verb, a0=0, t0=1), cfg)
+        state, _, _, _ = step(state, _act(v0=verb, a0=16, t0=1), cfg)
         for _ in range(10):
             state, _, _, _ = step(state, _act(), cfg)
         # Verify cooldown was applied and no NaNs
@@ -487,7 +507,7 @@ def test_aim_mask_collapses_when_cannot_turn():
     cfg = default_config()
     s = reset(jax.random.PRNGKey(9), make_element_masks_1v1(0x01, 0x02), config=cfg)
     mask0 = get_action_mask(s)
-    assert int(jnp.sum(mask0.aim[0])) == 64
+    assert int(jnp.sum(mask0.aim[0])) == 33
     assert int(jnp.sum(mask0.aim[1])) == 1  # inactive slot
 
     # Stunned or casting fighter cannot turn -> aim collapses to single bin (0) to eliminate dummy entropy
@@ -498,8 +518,8 @@ def test_aim_mask_collapses_when_cannot_turn():
         )
     )
     mask1 = get_action_mask(s_blocked)
-    assert int(jnp.sum(mask1.aim[0])) == 1 and bool(mask1.aim[0, 0])
-    assert int(jnp.sum(mask1.aim[2])) == 1 and bool(mask1.aim[2, 0])
+    assert int(jnp.sum(mask1.aim[0])) == 1 and bool(mask1.aim[0, 16])
+    assert int(jnp.sum(mask1.aim[2])) == 1 and bool(mask1.aim[2, 16])
 
 
 def test_step_record_events_false_bit_exact_parity():
@@ -516,7 +536,7 @@ def test_step_record_events_false_bit_exact_parity():
         key, k_m, k_a, k_v, k_r = jax.random.split(key, 5)
         act = Action(
             move=jax.random.randint(k_m, (4,), 0, 9),
-            aim=jax.random.randint(k_a, (4,), 0, 64),
+            aim=jax.random.randint(k_a, (4,), 0, 33),
             verb=jax.random.randint(k_v, (4,), 0, 10),
             range_tier=jax.random.randint(k_r, (4,), 0, 3),
         )

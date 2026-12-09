@@ -45,6 +45,60 @@ from kinetix.sim.env import make_element_masks_1v1
 TINY_NET = NetworkConfig(d_model=24, num_heads=2, num_attn_layers=1, gru_hidden=32, ffn_mult=2)
 
 
+def test_macro_step_repeats_movement_but_single_fires_verb(monkeypatch):
+    from kinetix.rl import rollout
+    from kinetix.sim.types import Action
+
+    action = Action(jnp.array([1, 0, 5, 0]), jnp.full(4, 16), jnp.array([1, 0, 4, 0]), jnp.ones(4, dtype=jnp.int32))
+    seen = []
+    def fake_step(state, act, config, *, record_events):
+        seen.append(act)
+        return state + 1, jnp.ones(4), state == 0, None
+    monkeypatch.setattr(rollout, "step", fake_step)
+    state, rewards, done, _ = rollout.step_macro(0, action, default_config())
+    assert state == 2 and bool(done)
+    np.testing.assert_array_equal(rewards, jnp.full(4, 2))
+    np.testing.assert_array_equal(seen[0].verb, action.verb)
+    np.testing.assert_array_equal(seen[1].verb, jnp.zeros(4))
+    np.testing.assert_array_equal(seen[1].range_tier, jnp.zeros(4))
+    np.testing.assert_array_equal(seen[1].move, action.move)
+    np.testing.assert_array_equal(seen[1].aim, action.aim)
+    seen.clear()
+    rollout.step_macro(0, action, default_config(), action_repeat=1)
+    assert len(seen) == 1
+
+
+def test_macro_step_terminal_reward_and_state_are_not_duplicated():
+    from kinetix.rl.rollout import step_macro
+    from kinetix.sim.env import reset, step
+    from kinetix.sim.types import Action
+
+    cfg = default_config()._replace(max_ticks=jnp.int32(1))
+    state = reset(jax.random.PRNGKey(920), make_element_masks_1v1(1, 2), config=cfg)
+    action = Action(jnp.ones(4, dtype=jnp.int32), jnp.full(4, 16), jnp.zeros(4, dtype=jnp.int32), jnp.zeros(4, dtype=jnp.int32))
+    expected, reward, _, _ = step(state, action, cfg)
+    actual, macro_reward, done, _ = step_macro(state, action, cfg)
+    assert bool(done) and int(actual.tick) == 1
+    np.testing.assert_array_equal(macro_reward, reward)
+    for a, b in zip(jax.tree.leaves(actual), jax.tree.leaves(expected)):
+        np.testing.assert_array_equal(a, b)
+
+
+def test_critic_loss_ignores_opponent_value_error():
+    cfg = default_config()
+    params = init_rl_params(jax.random.PRNGKey(930), TINY_NET)
+    carry = init_rollout_carry(jax.random.PRNGKey(931), 1, TINY_NET, cfg, use_team_symmetry=False)
+    _, batch = jax.jit(lambda c: collect_rollout(c, params, params.actor, rollout_len=2, net_config=TINY_NET, env_config=cfg, use_team_symmetry=False))(carry)
+    tr = batch.transitions
+    np.testing.assert_array_equal(tr.critic_state.global_features[..., -1], jnp.zeros((2, 1)))
+    def loss(returns, both):
+        return _ppo_minibatch_loss(params, tr, batch.init_actor_carry, batch.init_critic_carry, jnp.zeros_like(tr.log_prob), returns, net_config=TINY_NET, ppo_config=PPOConfig(train_both_teams=both))[1]["value_loss"]
+    returns = jnp.zeros_like(tr.values)
+    changed = returns.at[..., 1].set(1000.0)
+    np.testing.assert_array_equal(loss(returns, False), loss(changed, False))
+    assert float(loss(changed, True)) > float(loss(returns, True)) + 1000
+
+
 def test_analytical_gae_correctness() -> None:
     # 4-step trajectory with episode boundary at t=1 (done[1] = True)
     # and non-terminal bootstrap at t=3 (done[3] = False, last_value = 2.0)
@@ -275,7 +329,7 @@ def _unpacked_4slot_ppo_loss(
         a_carry, c_carry = carries
         obs_t, cstate_t, amask_t, act_t, prev_done_t = t_slice
         prev_done_f = jnp.broadcast_to(prev_done_t[:, None], (mb_size, 4))
-        a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f)
+        a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f, action_verb=act_t.verb)
         new_lp, ent = evaluate_actions(a_out.logits, amask_t, act_t)
         new_val, new_c_carry = critic.apply(params.critic, cstate_t, c_carry, prev_done_t)
         return (a_out.carry, new_c_carry), (new_lp, ent, new_val)
@@ -308,9 +362,12 @@ def _unpacked_4slot_ppo_loss(
     v_clipped = old_values + jnp.clip(
         new_values - old_values, -ppo_config.vf_clip_eps, ppo_config.vf_clip_eps
     )
-    value_loss = jnp.float32(0.5) * jnp.mean(
-        jnp.maximum((new_values - mb_team_returns) ** 2, (v_clipped - mb_team_returns) ** 2)
-    )
+    vf_max = jnp.maximum((new_values - mb_team_returns) ** 2, (v_clipped - mb_team_returns) ** 2)
+    if ppo_config.train_both_teams:
+        value_loss = jnp.float32(0.5) * jnp.mean(vf_max)
+    else:
+        vf_mask = jax.nn.one_hot(jnp.clip(mb_transitions.learner_team, 0, 1), 2, dtype=jnp.float32)
+        value_loss = 0.5 * jnp.sum(vf_max * vf_mask) / jnp.maximum(jnp.sum(vf_mask), 1.0)
     total_loss = (
         policy_loss
         + jnp.float32(ppo_config.vf_coef) * value_loss

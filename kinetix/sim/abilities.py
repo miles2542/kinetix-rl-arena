@@ -113,6 +113,8 @@ VERB_COOLDOWN_TICKS = jnp.array(
     dtype=jnp.int16,
 )
 
+VERB_IS_AIMED = jnp.array([v not in (0, 2, 12) for v in range(16)], dtype=jnp.bool_)
+
 VERB_IS_GROUND_TARGETED = jnp.array(
     [
         v in (VERB_FIRE_3, VERB_WATER_3, VERB_EARTH_2, VERB_AIR_2)

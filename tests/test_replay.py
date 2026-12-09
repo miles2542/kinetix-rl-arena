@@ -190,6 +190,23 @@ def test_drama_metrics_computation():
     assert 0.0 < metrics["composite_drama_score"] <= 1.0
 
 
+def test_policy_macro_cadence_keeps_every_replay_tick(tmp_path):
+    import jax
+    import jax.numpy as jnp
+    from kinetix.rl.networks import NetworkConfig, init_rl_params
+    from kinetix.rl.rollout import rollout_to_kxr
+    from kinetix.sim.config import default_config
+
+    cfg = NetworkConfig(d_model=24, num_heads=2, num_attn_layers=1, gru_hidden=32)
+    params = init_rl_params(jax.random.PRNGKey(940), cfg)
+    for terminal_tick in (1, 3, 4):
+        path = tmp_path / f"cadence_{terminal_tick}.kxr"
+        rollout_to_kxr(params, net_config=cfg, env_config=default_config()._replace(max_ticks=jnp.int32(terminal_tick)), max_ticks=6, action_repeat=2, output_path=path)
+        replay = load_kxr(path)
+        assert len(replay.ticks) == terminal_tick
+        assert replay.header["tick_hz"] == 20
+
+
 def test_showcase_match_end_to_end(tmp_path):
     out_file = tmp_path / "showcase.kxr"
     rep = run_showcase_match(output_path=out_file, seed=42, max_ticks=500)

@@ -18,6 +18,7 @@ from kinetix.sim.config import (
     MAX_FIGHTERS,
     MAX_TICKS,
     NUM_AIM,
+    POLAR_AIM_CENTER_BIN,
     NUM_MOVE,
     NUM_RANGE_TIERS,
     NUM_VERBS,
@@ -91,7 +92,7 @@ def get_action_mask(state: EnvState) -> ActionMask:
     aim_mask = jnp.where(
         can_turn[:, None],
         jnp.ones((MAX_FIGHTERS, NUM_AIM), dtype=jnp.bool_),
-        jnp.eye(1, NUM_AIM, dtype=jnp.bool_),
+        (jnp.arange(NUM_AIM) == POLAR_AIM_CENTER_BIN)[None, :],
     )
 
     # Verb availability

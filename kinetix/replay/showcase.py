@@ -12,7 +12,7 @@ import numpy as np
 from kinetix.replay.codec import AITelemetryFrame, KxrReplay, ReplayRecorder, save_kxr
 from kinetix.sim.config import (
     BALANCE_COMPETITIVE,
-    NUM_AIM,
+    angle_to_polar_aim_bin,
     VERB_AIR_1,
     VERB_AIR_2,
     VERB_AIR_3,
@@ -32,15 +32,15 @@ from kinetix.sim.config import (
     default_config,
 )
 from kinetix.sim.env import make_element_masks_1v1, reset, step
-from kinetix.sim.obs import get_action_mask
+from kinetix.sim.obs import compute_reference_bearing, get_action_mask
 from kinetix.sim.types import Action, EnvState
 
 TWO_PI = 2.0 * math.pi
 
 
-def _angle_to_aim(dx: float, dy: float) -> int:
+def _angle_to_aim(dx: float, dy: float, ref_ang: float) -> int:
     ang = math.atan2(dy, dx) % TWO_PI
-    return int(round(ang / TWO_PI * NUM_AIM)) % NUM_AIM
+    return int(angle_to_polar_aim_bin(jnp.float32(ang), jnp.float32(ref_ang)))
 
 
 def _angle_to_move(dx: float, dy: float) -> int:
@@ -147,8 +147,9 @@ def run_showcase_match(
         dx02, dy02 = float(p2[0] - p0[0]), float(p2[1] - p0[1])
         dist = math.hypot(dx02, dy02)
 
-        aim0 = _angle_to_aim(dx02, dy02)
-        aim2 = _angle_to_aim(-dx02, -dy02)
+        ref_ang, _, _ = compute_reference_bearing(state.fighters)
+        aim0 = _angle_to_aim(dx02, dy02, float(ref_ang[0]))
+        aim2 = _angle_to_aim(-dx02, -dy02, float(ref_ang[2]))
 
         # Tactical footsies & orbital spacing, rotating toward Central Shrine around t=280..360
         if 280 <= t <= 360:

@@ -48,6 +48,7 @@ from kinetix.sim.config import (
     MAX_PROJECTILES,
     MAX_ZONES,
     NUM_AIM,
+    POLAR_AIM_OFFSETS_RAD,
     NUM_VERBS,
     PROJ_FLAG_APPLY_CHILL,
     PROJ_FLAG_APPLY_IGNITE,
@@ -843,7 +844,8 @@ def _step_jit(
     move = jnp.where(move_ok, req_move, 0)
 
     req_aim = jnp.clip(action.aim.astype(jnp.int32), 0, NUM_AIM - 1)
-    aim_rad = req_aim.astype(jnp.float32) * (TWO_PI / float(NUM_AIM))
+    ref_ang, _, _ = compute_reference_bearing(f)
+    aim_rad = jnp.mod(ref_ang + POLAR_AIM_OFFSETS_RAD[req_aim], TWO_PI)
     req_tier = jnp.clip(action.range_tier.astype(jnp.int32), 0, 3).astype(jnp.uint8)
 
     can_turn = f.active & f.alive & (f.stunned_ticks <= 0) & (f.cast_ability == 0)

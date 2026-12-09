@@ -133,7 +133,7 @@ def test_determinism_identical_runs():
 
     act = Action(
         move=jnp.array([1, 0, 5, 0], dtype=jnp.int32),
-        aim=jnp.array([0, 0, 32, 0], dtype=jnp.int32),
+        aim=jnp.array([16, 16, 16, 16], dtype=jnp.int32),
         verb=jnp.array([VERB_FIRE_1, 0, 7, 0], dtype=jnp.int32),
         range_tier=jnp.zeros((4,), dtype=jnp.int32),
     )
@@ -304,7 +304,7 @@ def test_vmap_scan_zero_nan_stress():
             amask = get_action_mask(st)
             k1, k2, k3, k4 = jax.random.split(k, 4)
             move = jax.random.randint(k1, (4,), 0, 9)
-            aim = jax.random.randint(k2, (4,), 0, 64)
+            aim = jax.random.randint(k2, (4,), 0, 33)
             # Sample valid verbs using logits masked by -1e9
             logits = jnp.where(amask.verb, 0.0, -1e9)
             verb = jax.random.categorical(k3, logits, axis=-1)
@@ -370,10 +370,10 @@ def test_review_regressions_walk_speed_multiproc_plinth_aim_and_post_done():
             energy=jnp.full((4,), 80.0),
         )
     )
-    # Aim -Y is 270 deg = sector 48
+    # Center bin follows the enemy bearing toward -Y
     fire_w1 = Action(
         move=jnp.zeros((4,), dtype=jnp.int32),
-        aim=jnp.array([48, 0, 16, 0], dtype=jnp.int32),
+        aim=jnp.array([16, 16, 16, 16], dtype=jnp.int32),
         verb=jnp.array([7, 0, 0, 0], dtype=jnp.int32),
         range_tier=jnp.zeros((4,), dtype=jnp.int32),
     )

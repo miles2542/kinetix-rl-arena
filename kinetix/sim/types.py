@@ -14,7 +14,7 @@ class Action(NamedTuple):
 
     Each field has shape (MAX_FIGHTERS,) with integer dtypes:
       move:       0..8 (0=stop, 1..8=8 compass directions)
-      aim:        0..63 (64 world-compass sectors)
+      aim:        0..32 (33 target-relative polar offsets)
       verb:       0..15 (16 discrete verbs)
       range_tier: 0..3 (0=self, 1=4.0m, 2=7.5m, 3=11.0m)
     """
@@ -29,7 +29,7 @@ class ActionMask(NamedTuple):
     """Per-fighter boolean action masks for factorized heads."""
 
     move: jnp.ndarray  # bool[4, 9]
-    aim: jnp.ndarray  # bool[4, 64]
+    aim: jnp.ndarray  # bool[4, 33]
     verb: jnp.ndarray  # bool[4, 16]
     range_tier: jnp.ndarray  # bool[4, 4]
 

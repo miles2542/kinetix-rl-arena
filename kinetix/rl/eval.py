@@ -543,6 +543,7 @@ def _get_actor_vs_actor_jit(
     net_config: NetworkConfig,
     max_ticks: int,
     active_mask_tuple: tuple[bool, ...],
+    action_repeat: int = 2,
 ):
     """Build and cache a static-shape JIT runner for actor-vs-actor rollouts."""
     actor = EntityAttentionActor(config=net_config)
@@ -575,38 +576,43 @@ def _get_actor_vs_actor_jit(
             amask = jax.vmap(get_action_mask)(st)
 
             out0 = actor.apply(p0, obs, carry0, zeros_done)
-            act0, _, _ = sample_action(k0, out0.logits, amask)
+            act0, _, _ = sample_action(
+                k0, out0.logits, amask,
+                actor=actor, params=p0, policy_h=out0.policy_h,
+            )
 
             out1 = actor.apply(p1, obs, carry1, zeros_done)
-            act1, _, _ = sample_action(k1, out1.logits, amask)
+            act1, _, _ = sample_action(
+                k1, out1.logits, amask,
+                actor=actor, params=p1, policy_h=out1.policy_h,
+            )
 
             is_t0 = st.fighters.team == 0
             action = jax.tree.map(lambda a, b: jnp.where(is_t0, a, b), act0, act1)
 
-            next_st, _rew, step_done, info = jax.vmap(step, in_axes=(0, 0, None))(
-                st, action, env_config
+            def _physics_tick(c, i):
+                st_tick, done_tick = c
+                tick_action = action._replace(
+                    verb=jnp.where(i == 0, action.verb, jnp.zeros_like(action.verb)),
+                    range_tier=jnp.where(i == 0, action.range_tier, jnp.zeros_like(action.range_tier)),
+                )
+                next_st, _, step_done, info = jax.vmap(step, in_axes=(0, 0, None))(st_tick, tick_action, env_config)
+                tick_mask = jax.vmap(get_action_mask)(st_tick)
+                trace = _build_tick_trace(st_tick, next_st, tick_mask, tick_action, info, ~done_tick, shrine_xy)
+                return (next_st, done_tick | step_done), trace
+
+            (next_st, new_match_done), tick_trace = jax.lax.scan(
+                _physics_tick, (st, match_done), jnp.arange(action_repeat)
             )
-
-            valid_tick = ~match_done
-            new_match_done = match_done | step_done
-
-            # Freeze state once match_done so post-done ticks do not mutate winner_team
-            def _freeze(new_leaf, old_leaf):
-                shape = valid_tick.shape + (1,) * (new_leaf.ndim - valid_tick.ndim)
-                return jnp.where(valid_tick.reshape(shape), new_leaf, old_leaf)
-
-            frozen_next_st = jax.tree.map(_freeze, next_st, st)
-            tick_trace = _build_tick_trace(
-                st, next_st, amask, action, info, valid_tick, shrine_xy
-            )
-            return (frozen_next_st, out0.carry, out1.carry, new_match_done, key), tick_trace
+            return (next_st, out0.carry, out1.carry, new_match_done, key), tick_trace
 
         (final_st, _, _, _, _), traces = jax.lax.scan(
             _scan_step,
             (init_state, c0, c1, jnp.zeros((batch_n,), dtype=jnp.bool_), k_scan),
             None,
-            length=max_ticks,
+            length=max_ticks // action_repeat,
         )
+        traces = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), traces)
         return final_st.winner_team, traces
 
     return _run_jit
@@ -620,11 +626,12 @@ def _run_batch_rollouts_actor_vs_actor(
     net_config: NetworkConfig,
     env_config: EnvConfig,
     max_ticks: int,
+    action_repeat: int = 2,
     seed: int,
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     """Run a static-shape JIT+vmap batch of 1v1 matches and return (winner_team[B], traces)."""
     batch_n = int(element_masks_batch.shape[0])
-    run_jit = _get_actor_vs_actor_jit(net_config, max_ticks, _1V1_ACTIVE_MASK)
+    run_jit = _get_actor_vs_actor_jit(net_config, max_ticks, _1V1_ACTIVE_MASK, action_repeat=action_repeat)
     winners, traces = run_jit(
         team0_actor_params,
         team1_actor_params,
@@ -648,6 +655,7 @@ def _get_actor_vs_policy_fn_jit(
     active_mask_tuple: tuple[bool, ...],
     policy_fn: OpponentPolicyFn,
     return_traces: bool = False,
+    action_repeat: int = 2,
 ):
     """Build and cache a static-shape JIT runner for actor-vs-policy_fn rollouts."""
     actor = EntityAttentionActor(config=net_config)
@@ -679,7 +687,10 @@ def _get_actor_vs_policy_fn_jit(
             amask = jax.vmap(get_action_mask)(st)
 
             out_a = actor.apply(p_actor, obs, carry_a, zeros_done)
-            act_a, _, _ = sample_action(k_act, out_a.logits, amask)
+            act_a, _, _ = sample_action(
+                k_act, out_a.logits, amask,
+                actor=actor, params=p_actor, policy_h=out_a.policy_h,
+            )
 
             opp_keys = jax.random.split(k_opp, batch_n)
             act_opp = jax.vmap(policy_fn)(st, amask, opp_keys)
@@ -687,31 +698,32 @@ def _get_actor_vs_policy_fn_jit(
             is_actor = st.fighters.team == actor_team_id
             action = jax.tree.map(lambda a, b: jnp.where(is_actor, a, b), act_a, act_opp)
 
-            next_st, _rew, step_done, info = jax.vmap(step, in_axes=(0, 0, None))(
-                st, action, env_config
-            )
-            valid_tick = ~match_done
-            new_match_done = match_done | step_done
+            def _physics_tick(c, i):
+                st_tick, done_tick = c
+                tick_action = action._replace(
+                    verb=jnp.where(i == 0, action.verb, jnp.zeros_like(action.verb)),
+                    range_tier=jnp.where(i == 0, action.range_tier, jnp.zeros_like(action.range_tier)),
+                )
+                next_st, _, step_done, info = jax.vmap(step, in_axes=(0, 0, None))(st_tick, tick_action, env_config)
+                trace = (
+                    _build_tick_trace(st_tick, next_st, jax.vmap(get_action_mask)(st_tick), tick_action, info, ~done_tick, shrine_xy)
+                    if return_traces else None
+                )
+                return (next_st, done_tick | step_done), trace
 
-            def _freeze(new_leaf, old_leaf):
-                shape = valid_tick.shape + (1,) * (new_leaf.ndim - valid_tick.ndim)
-                return jnp.where(valid_tick.reshape(shape), new_leaf, old_leaf)
-
-            frozen_next_st = jax.tree.map(_freeze, next_st, st)
-            tick_out = (
-                _build_tick_trace(st, next_st, amask, action, info, valid_tick, shrine_xy)
-                if return_traces
-                else None
+            (next_st, new_match_done), tick_out = jax.lax.scan(
+                _physics_tick, (st, match_done), jnp.arange(action_repeat)
             )
-            return (frozen_next_st, out_a.carry, new_match_done, key), tick_out
+            return (next_st, out_a.carry, new_match_done, key), tick_out
 
         (final_st, _, _, _), traces = jax.lax.scan(
             _scan_step,
             (init_state, c_actor, jnp.zeros((batch_n,), dtype=jnp.bool_), k_scan),
             None,
-            length=max_ticks,
+            length=max_ticks // action_repeat,
         )
         if return_traces:
+            traces = jax.tree.map(lambda x: x.reshape((-1,) + x.shape[2:]), traces)
             return final_st.winner_team, traces
         return final_st.winner_team
 
@@ -727,10 +739,11 @@ def _run_batch_rollouts_actor_vs_policy_fn(
     net_config: NetworkConfig,
     env_config: EnvConfig,
     max_ticks: int,
+    action_repeat: int = 2,
     seed: int,
 ) -> np.ndarray:
     """Run a static-shape JIT+vmap batch of 1v1 matches vs a pure-JAX OpponentPolicyFn."""
-    run_jit = _get_actor_vs_policy_fn_jit(net_config, max_ticks, _1V1_ACTIVE_MASK, policy_fn)
+    run_jit = _get_actor_vs_policy_fn_jit(net_config, max_ticks, _1V1_ACTIVE_MASK, policy_fn, action_repeat=action_repeat)
     winners = run_jit(
         actor_params,
         jnp.int32(actor_team),
@@ -750,6 +763,7 @@ def evaluate_specialist_vs_dummy(
     env_config: EnvConfig | None = None,
     matches_per_opponent: int = 16,
     max_ticks: int = MAX_TICKS,
+    action_repeat: int = 2,
     seed: int = 0,
 ) -> dict[str, Any]:
     """Evaluate a specialist against a policy_fn across {1, 2, 4, 8} and compute behavioral metrics."""
@@ -763,7 +777,7 @@ def evaluate_specialist_vs_dummy(
 
     p_actor = _extract_actor_params(actor_params)
     run_jit = _get_actor_vs_policy_fn_jit(
-        net_config, max_ticks, _1V1_ACTIVE_MASK, policy_fn, return_traces=True
+        net_config, max_ticks, _1V1_ACTIVE_MASK, policy_fn, return_traces=True, action_repeat=action_repeat
     )
 
     opp_masks = (1, 2, 4, 8)
@@ -870,6 +884,7 @@ def evaluate_15x15_round_robin(
     env_config: EnvConfig | None = None,
     matches_per_pair: int = 2,
     max_ticks: int = MAX_TICKS,
+    action_repeat: int = 2,
     seed: int = 0,
     batch_size: int = 225,
 ) -> Eval15x15Result:
@@ -917,6 +932,7 @@ def evaluate_15x15_round_robin(
             net_config=net_config,
             env_config=env_config,
             max_ticks=max_ticks,
+            action_repeat=action_repeat,
             seed=seed + start,
         )
         all_winners.append(w_batch[:actual_n])
@@ -997,6 +1013,7 @@ def evaluate_vs_anchors(
     env_config: EnvConfig | None = None,
     matches_per_anchor: int = 8,
     max_ticks: int = MAX_TICKS,
+    action_repeat: int = 2,
     seed: int = 0,
     anchor_elos: dict[str, float] | None = None,
     anchor_masks: dict[str, int] | None = None,
@@ -1049,6 +1066,7 @@ def evaluate_vs_anchors(
                     net_config=net_config,
                     env_config=env_config,
                     max_ticks=max_ticks,
+                    action_repeat=action_repeat,
                     seed=a_seed + 1,
                 )
             else:
@@ -1059,6 +1077,7 @@ def evaluate_vs_anchors(
                     net_config=net_config,
                     env_config=env_config,
                     max_ticks=max_ticks,
+                    action_repeat=action_repeat,
                     seed=a_seed + 1,
                 )
             for wt in w0:
@@ -1077,6 +1096,7 @@ def evaluate_vs_anchors(
                     net_config=net_config,
                     env_config=env_config,
                     max_ticks=max_ticks,
+                    action_repeat=action_repeat,
                     seed=a_seed + 2,
                 )
             else:
@@ -1087,6 +1107,7 @@ def evaluate_vs_anchors(
                     net_config=net_config,
                     env_config=env_config,
                     max_ticks=max_ticks,
+                    action_repeat=action_repeat,
                     seed=a_seed + 2,
                 )
             for wt in w1:
@@ -1145,6 +1166,7 @@ def curate_top_drama_replays(
     net_config: NetworkConfig = NetworkConfig(),
     env_config: EnvConfig | None = None,
     max_ticks: int = MAX_TICKS,
+    action_repeat: int = 2,
     seed: int = 0,
     output_dir: str | Path | None = None,
 ) -> list[CuratedReplay]:
@@ -1185,6 +1207,7 @@ def curate_top_drama_replays(
             active_mask=active_mask,
             seed=match_seed,
             max_ticks=max_ticks,
+            action_repeat=action_repeat,
             policy_ids=policy_ids,  # type: ignore[arg-type]
             policy_elos=policy_elos,  # type: ignore[arg-type]
             output_path=None,

@@ -22,7 +22,23 @@ MAX_EVENTS_PER_TICK: int = 24
 
 # Action space dimensions
 NUM_MOVE: int = 9
-NUM_AIM: int = 64
+NUM_AIM: int = 33
+POLAR_AIM_CENTER_BIN: int = 16
+POLAR_AIM_OFFSETS_DEG: tuple[float, ...] = (
+    -180.0, -145.0, -115.0, -90.0, -70.0, -55.0, -42.0, -32.0, -25.0,
+    -20.0, -16.0, -13.0, -10.0, -7.5, -5.0, -2.5, 0.0, 2.5, 5.0,
+    7.5, 10.0, 13.0, 16.0, 20.0, 25.0, 32.0, 42.0, 55.0, 70.0,
+    90.0, 115.0, 145.0, 180.0,
+)
+POLAR_AIM_OFFSETS_RAD: jnp.ndarray = jnp.deg2rad(jnp.array(POLAR_AIM_OFFSETS_DEG, dtype=jnp.float32))
+
+
+def angle_to_polar_aim_bin(world_angle: jnp.ndarray, ref_angle: jnp.ndarray) -> jnp.ndarray:
+    """Quantize a world bearing relative to the current target bearing."""
+    delta = jnp.mod(world_angle - ref_angle + jnp.pi, 2.0 * jnp.pi) - jnp.pi
+    return jnp.argmin(jnp.abs(delta[..., None] - POLAR_AIM_OFFSETS_RAD), axis=-1).astype(jnp.int32)
+
+
 NUM_VERBS: int = 16
 NUM_RANGE_TIERS: int = 4
 RANGE_TIER_DISTANCES: tuple[float, float, float, float] = (0.0, 4.0, 7.5, 11.0)

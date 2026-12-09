@@ -419,7 +419,7 @@ def test_reset_switched_blocks() -> None:
     sp_mask = jnp.zeros((k_blocks,), dtype=jnp.bool_)
     loadout_probs = compute_loadout_sampling_probs(mode="joint")
 
-    # Advance rollout 3 ticks so env ticks and recurrent carries are non-zero
+    # Advance three policy decisions (six physics ticks) so carries are non-zero
     carry_mid, _, _ = collect_league_rollout(
         carry,
         learner_params,
@@ -433,7 +433,7 @@ def test_reset_switched_blocks() -> None:
     )
     # Mark prev_done=True across all envs to verify reset clears it only on changed blocks
     carry_mid = carry_mid._replace(prev_done=jnp.ones((num_envs,), dtype=jnp.bool_))
-    assert np.all(np.asarray(carry_mid.env_state.tick) == 3)
+    assert np.all(np.asarray(carry_mid.env_state.tick) == 6)
     assert np.any(np.asarray(carry_mid.opp_actor_carry) != 0.0)
     assert np.any(np.asarray(carry_mid.actor_carry) != 0.0)
     assert np.any(np.asarray(carry_mid.critic_carry) != 0.0)
@@ -451,7 +451,7 @@ def test_reset_switched_blocks() -> None:
     changed_envs = np.array([True, True, False, False, True, True, False, False], dtype=bool)
     ticks = np.asarray(reset_carry.env_state.tick)
     assert np.all(ticks[changed_envs] == 0)
-    assert np.all(ticks[~changed_envs] == 3)
+    assert np.all(ticks[~changed_envs] == 6)
 
     assert np.all(np.asarray(reset_carry.actor_carry)[changed_envs] == 0.0)
     assert np.all(np.asarray(reset_carry.opp_actor_carry)[changed_envs] == 0.0)
@@ -494,7 +494,7 @@ def test_reset_switched_blocks() -> None:
         use_team_symmetry=True,
     )
     assert np.all(np.asarray(sharded_reset.env_state.tick)[:, changed_envs] == 0)
-    assert np.all(np.asarray(sharded_reset.env_state.tick)[:, ~changed_envs] == 3)
+    assert np.all(np.asarray(sharded_reset.env_state.tick)[:, ~changed_envs] == 6)
     assert np.all(np.asarray(sharded_reset.opp_actor_carry)[:, changed_envs] == 0.0)
 
     # JIT-compiled sharded block reset with decoupled num_blocks
@@ -511,7 +511,7 @@ def test_reset_switched_blocks() -> None:
         l_probs_rep,
     )
     assert np.all(np.asarray(sharded_reset_jit.env_state.tick)[:, changed_envs] == 0)
-    assert np.all(np.asarray(sharded_reset_jit.env_state.tick)[:, ~changed_envs] == 3)
+    assert np.all(np.asarray(sharded_reset_jit.env_state.tick)[:, ~changed_envs] == 6)
 
     # Decoupled active_blocks < pool_size
     cfg_decoupled = LeagueConfig(pool_size=8, num_blocks=2, mode="joint")
