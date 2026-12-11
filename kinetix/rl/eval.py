@@ -1231,6 +1231,9 @@ def evaluate_vs_anchors(
 
     p_actor = _extract_actor_params(actor_params)
     anchor_elo_map = anchor_elos or {}
+    for name in anchors:
+        if name in anchor_elo_map and not math.isfinite(float(anchor_elo_map[name])):
+            raise ValueError(f"Anchor Elo for {name!r} must be finite")
     anchor_mask_map = anchor_masks or {}
 
     per_anchor_wr: dict[str, float] = {}

@@ -209,6 +209,30 @@ def test_anchor_eval_samples_only_selected_loadouts(monkeypatch):
     assert report["total_matches"] == 5
 
 
+def test_anchor_elo_calibration_shifts_candidate_rating(monkeypatch):
+    from kinetix.rl import eval as evaluator
+
+    def draws(actor, opponent, elements, **kwargs):
+        return np.full(len(elements), -1)
+    monkeypatch.setattr(evaluator, "_run_batch_rollouts_actor_vs_policy_fn", draws)
+    baseline = evaluate_vs_anchors({}, {"bot": dummy_bot_action}, matches_per_anchor=4, max_ticks=1)
+    calibrated = evaluate_vs_anchors({}, {"bot": dummy_bot_action}, matches_per_anchor=4,
+                                     max_ticks=1, anchor_elos={"bot": 1750.0})
+    assert baseline["estimated_elo"] == pytest.approx(1500.0)
+    assert calibrated["estimated_elo"] == pytest.approx(1750.0)
+    assert calibrated["anchor_elos"] == {"bot": 1750.0}
+
+
+@pytest.mark.parametrize("rating", [float("nan"), float("inf"), -float("inf")])
+def test_anchor_eval_rejects_nonfinite_ratings_before_rollouts(monkeypatch, rating):
+    from kinetix.rl import eval as evaluator
+
+    monkeypatch.setattr(evaluator, "_run_batch_rollouts_actor_vs_policy_fn",
+                        lambda *_a, **_kw: pytest.fail("Invalid calibration must fail before rollouts"))
+    with pytest.raises(ValueError, match="must be finite"):
+        evaluate_vs_anchors({}, {"bot": dummy_bot_action}, anchor_elos={"bot": rating})
+
+
 def test_aim_metrics_exclude_unaimed_and_self_targeted_casts():
     from kinetix.sim.config import VERB_AIR_2, VERB_EARTH_3
 

@@ -65,13 +65,127 @@ def test_eval_registry_opponents_exclude_self_and_cap_at_eight(tmp_path, monkeyp
     monkeypatch.setattr(worker, "init_rl_params", lambda *_: SimpleNamespace(actor={}))
     monkeypatch.setattr(worker, "_download_actor_from_registry", lambda _, prefix, __: Path(prefix))
     monkeypatch.setattr(worker, "load_actor_weights", lambda path, _: str(path))
-    anchors, masks = worker._load_specialist_anchors_from_registry(args, None, registry)
+    anchors, masks, elos = worker._load_specialist_anchors_from_registry(args, None, registry)
     assert len(anchors) == 8 and "self" not in anchors
     assert anchors.keys() == {f"opponent_{i}" for i in range(2, 10)}
     assert masks == {}
+    assert elos == {}
     args.mode = "joint"
-    anchors, _ = worker._load_specialist_anchors_from_registry(args, None, registry)
-    assert anchors == {}
+    anchors, _, _ = worker._load_specialist_anchors_from_registry(args, None, registry)
+    assert anchors == {"opponent_4": "opponent_4"}
+
+
+@pytest.mark.parametrize("source", ["no_registry", "missing", "unavailable", "checkpoint_conflict"])
+def test_explicit_eval_snapshot_never_falls_back(tmp_path, monkeypatch, source):
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "eval", "--snapshot-id", "requested", "--work-dir", str(tmp_path)])
+    registry = LeagueRegistryClient("test", backend=InMemoryHubBackend())
+    monkeypatch.setattr(worker, "init_rl_params", lambda *_: object())
+    monkeypatch.setattr(worker, "_load_params_from_local_dir", lambda *_: pytest.fail("Unrelated checkpoint loaded"))
+    monkeypatch.setattr(worker, "load_checkpoint", lambda *_: pytest.fail("Latest checkpoint loaded"))
+    latest = tmp_path / "checkpoints/latest/joint"
+    latest.mkdir(parents=True)
+    (latest / "params.msgpack").write_bytes(b"unrelated")
+    if source == "no_registry":
+        registry = None
+        error, message = ValueError, "without a registry"
+    elif source == "checkpoint_conflict":
+        args.checkpoint_dir = latest
+        error, message = ValueError, "identity would be ambiguous"
+    elif source == "missing":
+        error, message = ValueError, "not found in registry"
+    else:
+        registry.register_snapshot("requested", {"mode": "joint", "remote_prefix": "missing"})
+        error, message = FileNotFoundError, "No loadable weights"
+    with pytest.raises(error, match=message):
+        worker._load_eval_params(args, None, registry)
+
+
+def test_eval_snapshot_actor_only_and_random_default(tmp_path, monkeypatch):
+    from kinetix.workers import train_worker as worker
+    from kinetix.rl.networks import RLParams
+
+    template = RLParams(actor={"fresh": 1}, critic={"fresh": 2})
+    monkeypatch.setattr(worker, "init_rl_params", lambda *_: template)
+    args = parse_args(["--mode", "eval", "--work-dir", str(tmp_path)])
+    assert worker._load_eval_params(args, None, None) is template
+    registry = LeagueRegistryClient("test", backend=InMemoryHubBackend())
+    registry.register_snapshot("requested", {"mode": "specialist", "remote_prefix": "snap"})
+    monkeypatch.setattr(worker, "_download_checkpoint_from_registry", lambda *_: False)
+    monkeypatch.setattr(worker, "_download_train_state_from_registry", lambda *_: None)
+    monkeypatch.setattr(worker, "_download_actor_from_registry", lambda *_: Path("actor.msgpack"))
+    monkeypatch.setattr(worker, "load_actor_weights", lambda *_: {"trained": 3})
+    args.snapshot_id = "requested"
+    loaded = worker._load_eval_params(args, None, registry)
+    assert loaded.actor == {"trained": 3}
+    assert loaded.critic is template.critic
+    assert args._eval_snapshot_id == "requested"
+
+
+def test_training_rejects_reusing_a_rated_snapshot_before_initialization(tmp_path):
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "joint", "--snapshot-id", "rated", "--work-dir", str(tmp_path)])
+    registry = LeagueRegistryClient(f"local://{tmp_path / 'hub'}", namespace="test")
+    registry.register_snapshot("rated", {"mode": "joint", "estimated_elo": 1700.0})
+    before, revision = registry.load_registry()
+    with pytest.raises(ValueError, match="Snapshot ID already registered"):
+        worker._run_league_train(args, None, registry, float("inf"))
+    after, after_revision = registry.load_registry()
+    assert after == before and after_revision == revision
+
+
+def test_snapshot_elo_freezes_first_finite_anchor_estimate(tmp_path, monkeypatch):
+    from kinetix.workers import train_worker as worker
+
+    registry = LeagueRegistryClient("test", backend=InMemoryHubBackend())
+    for sid, rating in [("rated", 1732.0), ("legacy", None), ("invalid", float("nan"))]:
+        registry.register_snapshot(sid, {"mode": "specialist", "is_anchor": True,
+                                         "remote_prefix": sid, "specialist_mask": 1,
+                                         "estimated_elo": rating})
+    report = {"estimated_elo": 1620.0, "total_matches": 8}
+    worker._persist_snapshot_elo(registry, "rated", report)
+    worker._persist_snapshot_elo(registry, "legacy", report)
+    worker._persist_snapshot_elo(registry, "legacy", {**report, "estimated_elo": 1900.0})
+    worker._persist_snapshot_elo(registry, "invalid", {**report, "estimated_elo": float("inf")})
+    worker._persist_snapshot_elo(registry, "unknown", report)
+    args = parse_args(["--mode", "joint", "--snapshot-id", "legacy", "--work-dir", str(tmp_path)])
+    monkeypatch.setattr(worker, "init_rl_params", lambda *_: SimpleNamespace(actor={}))
+    monkeypatch.setattr(worker, "_download_actor_from_registry", lambda _, prefix, __: Path(prefix))
+    monkeypatch.setattr(worker, "load_actor_weights", lambda path, _: str(path))
+    anchors, masks, elos = worker._load_specialist_anchors_from_registry(args, None, registry)
+    assert anchors.keys() == {"rated", "invalid"}
+    assert masks == {"rated": 1, "invalid": 1}
+    assert elos == {"rated": 1732.0}
+    snapshots = registry.load_registry()[0]["snapshots"]
+    assert snapshots["legacy"]["estimated_elo"] == 1620.0
+    assert "unknown" not in snapshots
+
+
+def test_inline_joint_eval_passes_stored_anchor_elos(tmp_path, monkeypatch):
+    from kinetix.rl import eval as evaluator
+    from kinetix.sim.config import default_config
+    from kinetix.workers import train_worker as worker
+
+    args = parse_args(["--mode", "joint", "--eval-greedy", "--work-dir", str(tmp_path)])
+    registry = LeagueRegistryClient("test", backend=InMemoryHubBackend())
+    registry.register_snapshot("rated", {"mode": "joint", "remote_prefix": "rated",
+                                         "estimated_elo": 1732.0}, is_anchor=True)
+    monkeypatch.setattr(worker, "init_rl_params", lambda *_: SimpleNamespace(actor={}))
+    monkeypatch.setattr(worker, "_download_actor_from_registry", lambda *_: Path("actor.msgpack"))
+    monkeypatch.setattr(worker, "load_actor_weights", lambda *_: {})
+    temperatures = []
+    def evaluate(*_, **kwargs):
+        assert kwargs["anchor_elos"] == {"rated": 1732.0}
+        assert kwargs["anchor_masks"] == {}
+        temperatures.append(kwargs.get("eval_temperature", 1.0))
+        return {"per_anchor_win_rate": {"sparring_bot": 0.5}, "estimated_elo": 1620.0}
+    monkeypatch.setattr(evaluator, "evaluate_vs_anchors", evaluate)
+    report = worker._run_inline_league_eval(args, {}, net_config=None, env_config=default_config(),
+                                           registry=registry, step_num=0, last_metrics={}, zero_nan_ok=True)
+    assert temperatures == [1.0, 0.0]
+    assert report["estimated_elo"] == 1620.0
 
 
 def test_registry_namespace_and_local_delete(tmp_path):
@@ -157,11 +271,15 @@ def test_subset_eval_wires_gates_replays_and_namespaced_report(tmp_path, monkeyp
     from kinetix.rl.networks import RLParams
     from kinetix.workers import train_worker as worker
 
-    args = parse_args(["--mode", "eval", "--loadout-subset", "single", "--hf-prefix", "training",
+    args = parse_args(["--mode", "eval", "--eval-greedy", "--loadout-subset", "single", "--hf-prefix", "training",
                        "--work-dir", str(tmp_path), "--eval-max-ticks", "4"])
     registry = LeagueRegistryClient(f"local://{tmp_path / 'hub'}", namespace=args.hf_prefix)
-    monkeypatch.setattr(worker, "_load_eval_params", lambda *_: RLParams(actor={}, critic={}))
-    monkeypatch.setattr(worker, "_load_specialist_anchors_from_registry", lambda *_: ({}, {}))
+    registry.register_snapshot("evaluated", {"mode": "joint"})
+    def load_params(*_):
+        args._eval_snapshot_id = "evaluated"
+        return RLParams(actor={}, critic={})
+    monkeypatch.setattr(worker, "_load_eval_params", load_params)
+    monkeypatch.setattr(worker, "_load_specialist_anchors_from_registry", lambda *_: ({}, {}, {"rated": 1700.0}))
     monkeypatch.setattr(worker, "_device_summary", lambda *_: {})
     def round_robin(*_, **__):
         pytest.fail("Subset evaluation must skip full round robin")
@@ -176,7 +294,9 @@ def test_subset_eval_wires_gates_replays_and_namespaced_report(tmp_path, monkeyp
     monkeypatch.setattr(evaluator, "evaluate_loadout_gate", gate)
     def anchors(*_, **kwargs):
         assert kwargs["loadout_masks"] == (1, 2, 4, 8)
-        return {}
+        assert kwargs["anchor_elos"] == {"rated": 1700.0}
+        return {"estimated_elo": 1800.0 if kwargs.get("eval_temperature", 1.0) else 1900.0,
+                "total_matches": 8}
     monkeypatch.setattr(evaluator, "evaluate_vs_anchors", anchors)
     def curate(params, specs, **kwargs):
         assert len(specs) == kwargs["top_k"] == 8
@@ -191,6 +311,8 @@ def test_subset_eval_wires_gates_replays_and_namespaced_report(tmp_path, monkeyp
     assert calls == [1.0, 0.0]
     report = json.loads((tmp_path / "eval_report.json").read_text())
     assert "loadout_gate_stochastic" in report and "loadout_gate_greedy" in report
+    assert report["snapshot_id"] == "evaluated"
+    assert registry.load_registry()[0]["snapshots"]["evaluated"]["estimated_elo"] == 1800.0
     assert (tmp_path / "hub/training/eval_reports/latest/eval_report.json").exists()
     assert list((tmp_path / "hub/training/replays").rglob("*.kxr"))
 

@@ -898,6 +898,10 @@ def _run_league_train(
     registry: LeagueRegistryClient | None,
     deadline: float,
 ) -> int:
+    if registry is not None and args.snapshot_id:
+        registered, _ = registry.load_registry()
+        if args.snapshot_id.strip() in registered.get("snapshots", {}):
+            raise ValueError(f"Snapshot ID already registered: {args.snapshot_id.strip()!r}; use a new ID for new weights")
     from kinetix.rl.league import (
         SLOT_ROLE_EXPLOITER,
         SLOT_ROLE_PFSP,
@@ -1428,6 +1432,10 @@ def _run_league_train(
 
     if registry is not None:
         remote_prefix = _hub_path(args.hf_prefix, f"snapshots/{snap_id}")
+        reg, _ = registry.load_registry()
+        if snap_id in reg.get("snapshots", {}):
+            raise ValueError(f"Snapshot ID already registered: {snap_id!r}; refusing to replace its weights")
+        estimated_elo = _finite_elo(eval_payload.get("estimated_elo")) if eval_payload is not None else None
         registry.upload_artifact_bundle(
             local_latest_dir,
             _hub_path(args.hf_prefix, f"checkpoints/latest/{mode_key}"),
@@ -1449,6 +1457,7 @@ def _run_league_train(
                 "win_rate": round(win_rate, 4),
                 "remote_prefix": remote_prefix,
                 "is_anchor": _qualifies_as_anchor(eval_payload),
+                **({"estimated_elo": estimated_elo} if estimated_elo is not None else {}),
             },
             is_anchor=_qualifies_as_anchor(eval_payload),
             is_exploiter=(args.mode == "exploiter"),
@@ -1479,33 +1488,56 @@ def _qualifies_as_anchor(report: dict[str, Any] | None) -> bool:
     return report is not None and float(report.get("vs_sparring_bot", 0.0)) >= 0.75
 
 
+def _finite_elo(value: Any) -> float | None:
+    try:
+        rating = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return rating if math.isfinite(rating) else None
+
+
+def _persist_snapshot_elo(
+    registry: LeagueRegistryClient, snapshot_id: str, report: dict[str, Any],
+) -> None:
+    rating = _finite_elo(report.get("estimated_elo"))
+    if rating is None or not report.get("total_matches", 0):
+        return
+
+    def _mutate(reg: dict[str, Any]) -> dict[str, Any]:
+        meta = reg.get("snapshots", {}).get(snapshot_id)
+        if meta is not None and _finite_elo(meta.get("estimated_elo")) is None:
+            meta["estimated_elo"] = rating
+        return reg
+
+    registry.update_registry_cas(_mutate, commit_message=f"Calibrate snapshot {snapshot_id}")
+
+
 def _load_specialist_anchors_from_registry(
     args: argparse.Namespace,
     net_config: NetworkConfig,
     registry: LeagueRegistryClient | None,
-) -> tuple[dict[str, Any], dict[str, int]]:
-    """Load registered opponent actors and their trained loadout masks."""
+) -> tuple[dict[str, Any], dict[str, int], dict[str, float]]:
+    """Load registered opponent actors, specialist masks, and calibrated ratings."""
     if registry is None:
-        return {}, {}
+        return {}, {}, {}
     reg, _ = registry.load_registry()
     active_anchors = set(reg.get("active_anchors", []))
     template_actor = init_rl_params(jax.random.PRNGKey(args.seed), net_config).actor
     cache_dir = args.work_dir / "eval_cache" / "anchors"
     anchors: dict[str, Any] = {}
     anchor_masks: dict[str, int] = {}
+    anchor_elos: dict[str, float] = {}
     items = reversed(_sorted_snapshot_items(reg)) if args.mode == "eval" else _sorted_snapshot_items(reg)
     for sid, meta in items:
+        if sid == getattr(args, "_eval_snapshot_id", args.snapshot_id):
+            continue
         if args.mode == "eval":
-            if sid == getattr(args, "_eval_snapshot_id", args.snapshot_id):
-                continue
             if not (bool(meta.get("is_anchor", False)) or bool(meta.get("is_exploiter", False))
                     or meta.get("mode") in ("specialist", "anchor", "joint", "exploiter")):
                 continue
             if len(anchors) >= 8:
                 break
         else:
-            if meta.get("mode") != "specialist":
-                continue
             if not (bool(meta.get("is_anchor", False)) or sid in active_anchors):
                 continue
         remote_prefix = str(meta.get("remote_prefix", "")).strip("/")
@@ -1514,9 +1546,12 @@ def _load_specialist_anchors_from_registry(
         actor_path = _download_actor_from_registry(registry, remote_prefix, cache_dir / sid)
         if actor_path is not None:
             anchors[sid] = load_actor_weights(actor_path, template_actor)
+            rating = _finite_elo(meta.get("estimated_elo"))
+            if rating is not None:
+                anchor_elos[sid] = rating
             if meta.get("mode") == "specialist" and meta.get("specialist_mask") is not None:
                 anchor_masks[sid] = int(meta["specialist_mask"])
-    return anchors, anchor_masks
+    return anchors, anchor_masks, anchor_elos
 
 
 def _run_inline_league_eval(
@@ -1567,7 +1602,7 @@ def _run_inline_league_eval(
 
     if args.mode == "joint":
         anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
-        spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
+        spec_anchors, spec_masks, anchor_elos = _load_specialist_anchors_from_registry(
             args, net_config, registry
         )
         anchors.update(spec_anchors)
@@ -1579,6 +1614,7 @@ def _run_inline_league_eval(
             matches_per_anchor=24,
             max_ticks=_resolve_eval_max_ticks(args, env_config),
             seed=args.seed + step_num,
+            anchor_elos=anchor_elos,
             anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
         )
         value_loss = float(jnp.mean(last_metrics.get("value_loss", jnp.float32(0.0))))
@@ -1595,6 +1631,7 @@ def _run_inline_league_eval(
             payload["greedy"] = evaluate_vs_anchors(
                 actor_params, anchors, net_config=net_config, env_config=env_config,
                 matches_per_anchor=24, max_ticks=_resolve_eval_max_ticks(args, env_config),
+                anchor_elos=anchor_elos,
                 seed=args.seed + step_num, anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args), eval_temperature=0.0,
             )
         _emit_json("joint_eval", **payload)
@@ -1670,6 +1707,10 @@ def _load_eval_params(
     net_config: NetworkConfig,
     registry: LeagueRegistryClient | None,
 ) -> RLParams:
+    if args.snapshot_id and args.checkpoint_dir is not None:
+        raise ValueError("Use either --snapshot-id or --checkpoint-dir, not both; snapshot identity would be ambiguous")
+    if args.snapshot_id and registry is None:
+        raise ValueError(f"Cannot load requested snapshot {args.snapshot_id!r} without a registry")
     template = init_rl_params(jax.random.PRNGKey(args.seed), net_config)
 
     if args.checkpoint_dir is not None:
@@ -1683,6 +1724,8 @@ def _load_eval_params(
         snap_items = _sorted_snapshot_items(reg)
         if args.snapshot_id:
             candidates = [(sid, meta) for sid, meta in snap_items if sid == args.snapshot_id]
+            if not candidates:
+                raise ValueError(f"Requested snapshot {args.snapshot_id!r} not found in registry")
         else:
             eval_mode = getattr(args, "eval_mode", "joint")
             if eval_mode != "any":
@@ -1723,6 +1766,8 @@ def _load_eval_params(
                 args._eval_snapshot_id = sid
                 return RLParams(actor=actor, critic=template.critic)
 
+        if args.snapshot_id:
+            raise FileNotFoundError(f"No loadable weights for requested snapshot {args.snapshot_id!r}")
         eval_mode = getattr(args, "eval_mode", "joint")
         if eval_mode != "any" and not args.snapshot_id:
             latest_cache = eval_cache / f"latest_{eval_mode}"
@@ -1772,7 +1817,7 @@ def _run_eval_mode(
         seed=args.seed,
     ) if full_round_robin else None
     anchors: dict[str, Any] = {"dummy_bot": dummy_bot_action, "sparring_bot": sparring_bot_action}
-    spec_anchors, spec_masks = _load_specialist_anchors_from_registry(
+    spec_anchors, spec_masks, anchor_elos = _load_specialist_anchors_from_registry(
         args, net_config, registry
     )
     anchors.update(spec_anchors)
@@ -1784,10 +1829,13 @@ def _run_eval_mode(
         matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
         max_ticks=_resolve_eval_max_ticks(args, env_config),
         seed=args.seed,
+        anchor_elos=anchor_elos,
         anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
     )
 
     eval_dict = eval_result.to_dict() if eval_result is not None else {}
+    if getattr(args, "_eval_snapshot_id", None) is not None:
+        eval_dict["snapshot_id"] = args._eval_snapshot_id
     for label, temperature in (("stochastic", 1.0), ("greedy", 0.0)):
         gate = evaluate_loadout_gate(
             rl_params.actor, env_config, loadout_masks, net_config=net_config,
@@ -1811,6 +1859,7 @@ def _run_eval_mode(
             rl_params.actor, anchors, net_config=net_config, env_config=env_config,
             matches_per_anchor=max(4, args.eval_matches_per_pair * 4),
             max_ticks=_resolve_eval_max_ticks(args, env_config), seed=args.seed, anchor_masks=spec_masks, loadout_masks=_active_loadout_masks(args),
+            anchor_elos=anchor_elos,
             eval_temperature=0.0,
         )
         eval_dict["greedy"] = greedy
@@ -1906,6 +1955,9 @@ def _run_eval_mode(
             commit_message=f"Upload eval_report.json for {report_sub}",
         )
         registry.record_eval_report(eval_dict)
+        snapshot_id = getattr(args, "_eval_snapshot_id", None)
+        if snapshot_id is not None:
+            _persist_snapshot_elo(registry, snapshot_id, anchor_report)
 
     elapsed = time.monotonic() - t0
     mean_win_rate = float(np.mean(eval_result.win_matrix)) if eval_result is not None else eval_dict["loadout_gate_stochastic"]["overall"]["win_rate"]
