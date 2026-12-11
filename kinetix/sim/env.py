@@ -137,6 +137,37 @@ MOVE_VECS = jnp.concatenate(
 )  # float32[9, 2]
 
 TWO_PI: float = 2.0 * math.pi
+WAVE_HEAL_SPENT = 1 << MAX_FIGHTERS
+
+
+def _pillar_blocks_burst(start, end, pillars):
+    """Intersect the chest-height segment with each pillar's finite cylinder."""
+    delta = end - start
+    start_z = start[..., 2, None] + 0.85
+    dz = delta[..., 2, None]
+    base = pillars.pos[:, 2]
+    top = base + pillars.height
+    denom = jnp.where(dz != 0.0, dz, 1.0)
+    t_base, t_top = (base - start_z) / denom, (top - start_z) / denom
+    lo = jnp.where(dz == 0.0, 0.0, jnp.maximum(0.0, jnp.minimum(t_base, t_top)))
+    hi = jnp.where(dz == 0.0, 1.0, jnp.minimum(1.0, jnp.maximum(t_base, t_top)))
+    z_overlap = (lo <= hi) & ((dz != 0.0) | ((base <= start_z) & (start_z <= top)))
+    offset = pillars.pos[:, :2] - start[..., None, :2]
+    dxy = delta[..., None, :2]
+    length_sq = jnp.sum(dxy * dxy, axis=-1)
+    t = jnp.sum(offset * dxy, axis=-1) / jnp.where(length_sq > 0, length_sq, 1.0)
+    closest = offset - jnp.clip(t, lo, hi)[..., None] * dxy
+    return jnp.any(pillars.active & z_overlap & (jnp.sum(closest**2, axis=-1) <= pillars.radius**2), axis=-1)
+
+
+def _passes_own_pillar(ability, owner, fighters, pillars):
+    earth_shot = (ability == VERB_EARTH_1) | ((ability == VERB_PRIMARY) & fighters.element_mask[owner, ELEM_EARTH])
+    return earth_shot[:, None] & ~pillars.is_static & (owner[:, None] == pillars.owner_id)
+
+
+def _in_guard_arc(aim_vec, incoming, omni):
+    # sin/cos of a cardinal heading can put an exact side hit a few float32 ulps behind the plane.
+    return omni | (jnp.sum(aim_vec * -incoming) >= -4 * jnp.finfo(jnp.float32).eps)
 
 
 def make_element_masks_1v1(mask_team0: int, mask_team1: int) -> jnp.ndarray:
@@ -341,6 +372,7 @@ def _apply_direct_hit(
     apply_chill: jnp.ndarray,
     core_params,
     record_events: bool = True,
+    parried=False,
 ) -> tuple[FighterState, ProjectileState, ZoneState, TickEvents, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Apply a direct hit with Guard, Armor, and Cross-Element Reactions (single-traced)."""
     src_id_i = jnp.int32(src_id)
@@ -349,16 +381,17 @@ def _apply_direct_hit(
         hit_cond
         & fighters.active[dst_id_i]
         & fighters.alive[dst_id_i]
+        & (fighters.hp[dst_id_i] > 0.0)
         & (fighters.iframe_ticks[dst_id_i] <= 0)
     )
 
     dst_aim_vec = jnp.array(
         [jnp.cos(fighters.aim[dst_id_i]), jnp.sin(fighters.aim[dst_id_i])], dtype=jnp.float32
     )
-    to_threat = safe_normalize(-knockback_dir)
-    facing_dot = jnp.sum(dst_aim_vec * to_threat)
-    in_guard_arc = core_params.guard_omnidirectional[dst_id_i] | (facing_dot >= 0.5)
+    in_guard_arc = _in_guard_arc(dst_aim_vec, safe_normalize(knockback_dir), core_params.guard_omnidirectional[dst_id_i])
     is_guarded = valid_target & (fighters.guard_ticks[dst_id_i] > 0) & in_guard_arc
+    blocked = is_guarded | parried
+    first_block = blocked & (fighters.guard_elapsed[dst_id_i] < GUARD_DURATION_TICKS)
 
     raw_block = core_params.guard_block_frac[dst_id_i]
     eff_block = jnp.where(guard_cracker, raw_block * 0.4, raw_block)
@@ -419,8 +452,8 @@ def _apply_direct_hit(
     )
 
     total_dmg = final_dmg + rx_bonus
-    heal_on_block = jnp.where(is_guarded, core_params.guard_heal_hp[dst_id_i], 0.0)
-    energy_on_block = jnp.where(is_guarded, core_params.guard_refund_energy[dst_id_i], 0.0)
+    heal_on_block = jnp.where(first_block, core_params.guard_heal_hp[dst_id_i], 0.0)
+    energy_on_block = jnp.where(first_block, core_params.guard_refund_energy[dst_id_i], 0.0)
     post_armor_ticks = jnp.where(
         is_guarded & core_params.guard_zero_kb_armor[dst_id_i],
         jnp.maximum(fighters.armored_ticks[dst_id_i], jnp.int16(10)),
@@ -447,6 +480,9 @@ def _apply_direct_hit(
             new_vz
         ),
         guard_ticks=fighters.guard_ticks.at[dst_id_i].set(new_guard_ticks),
+        guard_elapsed=fighters.guard_elapsed.at[dst_id_i].set(
+            jnp.where(first_block, jnp.int16(GUARD_DURATION_TICKS), fighters.guard_elapsed[dst_id_i])
+        ),
         armored_ticks=fighters.armored_ticks.at[dst_id_i].set(post_armor_ticks),
         armor_reduction=fighters.armor_reduction.at[dst_id_i].set(post_armor_red),
         ignited_ticks=fighters.ignited_ticks.at[dst_id_i].set(
@@ -467,7 +503,7 @@ def _apply_direct_hit(
     )
 
     # Fire Cinder Aegis thermal shockwave pulse on successful block (2.5m radius)
-    do_pulse = is_guarded & core_params.guard_thermal_pulse[dst_id_i]
+    do_pulse = first_block & core_params.guard_thermal_pulse[dst_id_i]
     pulse_dists = safe_norm(fighters.pos[:, :2] - fighters.pos[dst_id_i, :2][None, :], axis=-1)
     pulse_dz = jnp.abs(fighters.pos[:, 2] - fighters.pos[dst_id_i, 2])
     pulse_targets = (
@@ -497,7 +533,7 @@ def _apply_direct_hit(
 
     events = append_event(
         events,
-        is_guarded,
+        blocked,
         EVENT_GUARD_BLOCK,
         dst_id_i,
         src_id_i,
@@ -568,7 +604,7 @@ def _release_ability_for_fighter(
     )
     p_spd = jnp.where(
         is_prim, core_params.primary_speed[i],
-        jnp.where(is_f1, 20.0, jnp.where(is_w1, 26.0, jnp.where(is_w2, 14.0, jnp.where(is_e1, 16.5, 24.0))))
+        jnp.where(is_f1, 20.0, jnp.where(is_w1, 26.0, jnp.where(is_w2, 14.0, jnp.where(is_e1, 22.0, 24.0))))
     )
     p_rad = jnp.where(
         is_prim, core_params.primary_radius[i],
@@ -632,19 +668,12 @@ def _release_ability_for_fighter(
         flags=p_flags,
     )
 
-    # WATER_2 ally heal (+8 * pwr HP within 4.5m)
-    do_w2 = release_cond & is_w2
-    ally_dists = safe_norm(fighters.pos[:, :2] - pos_i[:2][None, :], axis=-1)
-    heal_mask = do_w2 & fighters.active & fighters.alive & (fighters.team == team_i) & (ally_dists <= 4.5)
-    fighters = fighters._replace(
-        hp=jnp.where(heal_mask, jnp.minimum(fighters.max_hp, fighters.hp + 8.0 * pwr), fighters.hp)
-    )
-
     # --- 2. Single merged zone spawn (FIRE_3, WATER_3, AIR_2) ---
     is_f3 = ab == VERB_FIRE_3
     is_w3 = ab == VERB_WATER_3
     is_a2 = ab == VERB_AIR_2
-    spawns_zone = release_cond & (is_f3 | is_w3 | is_a2)
+    f3_clear = (fighters.cast_range_tier[i] == 0) | ~_pillar_blocks_burst(pos_i, target_pos3, pillars)
+    spawns_zone = release_cond & ((is_f3 & f3_clear) | is_w3 | is_a2)
     z_rad = jnp.where(is_f3, 2.8, jnp.where(is_w3, 3.2, 3.0))
     z_h = jnp.where(is_f3, 2.5, jnp.where(is_w3, 2.4, 2.6))
     z_kind = jnp.where(is_f3, ZONE_INFERNO_TELEGRAPH, jnp.where(is_w3, ZONE_MIST, ZONE_VORTEX)).astype(jnp.uint8)
@@ -667,6 +696,7 @@ def _release_ability_for_fighter(
 
     # AIR_2 self/ally vertical vault when range_tier == 0
     is_self_vault = release_cond & is_a2 & (fighters.cast_range_tier[i] == 0)
+    ally_dists = safe_norm(fighters.pos[:, :2] - pos_i[:2], axis=-1)
     vault_mask = is_self_vault & fighters.active & fighters.alive & (fighters.team == team_i) & (ally_dists <= 2.5) & (fighters.pos[:, 2] <= ground_height_at(fighters.pos[:, :2], config.plinth_height) + 0.35)
     fighters = fighters._replace(
         vel=fighters.vel.at[:, 2].set(jnp.where(vault_mask, jnp.float32(7.5), fighters.vel[:, 2]))
@@ -691,10 +721,10 @@ def _release_ability_for_fighter(
         ),
     )
 
-    # --- 4. Single merged AoE/cone hit loop (FIRE_2, EARTH_2 rise, EARTH_3 slam, AIR_3 gust) ---
+    # --- 4. Single merged AoE/cone hit loop (FIRE_2, WATER_3, EARTH_2, EARTH_3, AIR_3) ---
     is_f2 = ab == VERB_FIRE_2
     is_a3 = ab == VERB_AIR_3
-    any_aoe = release_cond & (is_f2 | is_e2 | is_e3 | is_a3)
+    any_aoe = release_cond & (is_f2 | is_w3 | is_e2 | is_e3 | is_a3)
 
     d_from_self = fighters.pos[:, :2] - pos_i[:2][None, :]  # (4, 2)
     dist_self = safe_norm(d_from_self, axis=-1)
@@ -704,19 +734,20 @@ def _release_ability_for_fighter(
     grounded = fighters.pos[:, 2] <= (ground_height_at(fighters.pos[:, :2], config.plinth_height) + 0.35)
     is_enemy = (jnp.arange(MAX_FIGHTERS) != i) & (fighters.team != team_i)
 
-    hit_f2 = is_f2 & is_enemy & (dist_self <= 4.2) & (cos_self >= 0.7071) & (jnp.abs(fighters.pos[:, 2] - pos_i[2]) <= 1.8)
+    hit_f2 = is_f2 & is_enemy & (dist_self <= 5.0) & (cos_self >= 0.7071) & (jnp.abs(fighters.pos[:, 2] - pos_i[2]) <= 1.8)
+    hit_w3 = is_w3 & is_enemy & (dist_target <= z_rad) & (fighters.pos[:, 2] >= target_z - FIGHTER_HEIGHT) & (fighters.pos[:, 2] <= target_z + z_h)
     hit_e2 = is_e2 & is_enemy & (dist_target <= 1.55) & (fighters.pos[:, 2] >= target_z - 0.5) & (fighters.pos[:, 2] <= target_z + DYN_PILLAR_HEIGHT + 1.0)
-    hit_e3 = is_e3 & is_enemy & (dist_self <= 3.2) & grounded & (jnp.abs(fighters.pos[:, 2] - pos_i[2]) <= 1.2)
+    hit_e3 = is_e3 & is_enemy & (dist_self <= 4.8) & grounded & (jnp.abs(fighters.pos[:, 2] - pos_i[2]) <= 1.2)
     hit_a3 = is_a3 & is_enemy & (dist_self <= 5.5) & (cos_self >= 0.5) & (jnp.abs(fighters.pos[:, 2] - pos_i[2]) <= 2.2)
-    aoe_hit_mask = any_aoe & (hit_f2 | hit_e2 | hit_e3 | hit_a3)
+    aoe_hit_mask = any_aoe & (hit_f2 | hit_w3 | hit_e2 | hit_e3 | hit_a3)
 
-    aoe_dmg = jnp.where(is_f2, 18.0, jnp.where(is_e2, 11.0, jnp.where(is_e3, 20.0, 12.0))) * pwr
+    aoe_dmg = jnp.where(is_f2, 22.0, jnp.where(is_e2, 11.0, jnp.where(is_e3, 20.0, jnp.where(is_w3, 8.0, 12.0)))) * pwr
     aoe_kb_mag = jnp.where(is_f2, 9.0, jnp.where(is_e2, 7.5, jnp.where(is_e3, 8.0, 13.5)))
     aoe_vz = jnp.where(is_f2, 0.0, jnp.where(is_e2, 4.5, jnp.where(is_e3, 6.0, 2.5)))
-    aoe_elem = jnp.where(is_f2, ELEM_FIRE, jnp.where(is_e2 | is_e3, ELEM_EARTH, ELEM_AIR)).astype(jnp.uint8)
+    aoe_elem = jnp.where(is_w3, ELEM_WATER, jnp.where(is_f2, ELEM_FIRE, jnp.where(is_e2 | is_e3, ELEM_EARTH, ELEM_AIR))).astype(jnp.uint8)
     aoe_gc = is_e3
     aoe_ign = is_f2
-    aoe_kb_dirs = jnp.where(is_e2, d_from_target, jnp.where(is_a3, jnp.broadcast_to(dir2[None, :], (4, 2)), d_from_self))
+    aoe_kb_dirs = jnp.where(is_e2 | is_w3, d_from_target, jnp.where(is_a3, jnp.broadcast_to(dir2[None, :], (4, 2)), d_from_self))
 
     def aoe_body(j, carry):
         f_c, p_c, z_c, ev_c, dd_c, hc_c, rx_c = carry
@@ -727,8 +758,8 @@ def _release_ability_for_fighter(
             dst_id=j,
             base_damage=aoe_dmg,
             knockback_dir=aoe_kb_dirs[j],
-            knockback_mag=aoe_kb_mag,
-            knock_up_vz=aoe_vz,
+            knockback_mag=jnp.where(is_w3, 0.0, aoe_kb_mag),
+            knock_up_vz=jnp.where(is_w3, 0.0, aoe_vz),
             elem_id=aoe_elem,
             ability_id=ab,
             guard_cracker=aoe_gc,
@@ -848,7 +879,7 @@ def _step_jit(
     aim_rad = jnp.mod(ref_ang + POLAR_AIM_OFFSETS_RAD[req_aim], TWO_PI)
     req_tier = jnp.clip(action.range_tier.astype(jnp.int32), 0, 3).astype(jnp.uint8)
 
-    can_turn = f.active & f.alive & (f.stunned_ticks <= 0) & (f.cast_ability == 0)
+    can_turn = f.active & f.alive & (f.stunned_ticks <= 0) & (f.cast_ability == 0) & (state.fighters.guard_ticks == 0)
     f = f._replace(
         aim=jnp.where(can_turn, aim_rad, f.aim),
         last_verb=verb.astype(jnp.uint8),
@@ -1024,7 +1055,8 @@ def _step_jit(
         pillars.pos[None, :, :2], pillars.radius[None, :],
     )
     blocked = is_outside_octagon(f.pos[:, :2] + release_dir * 1.5, arena_radius=config.arena_radius) | jnp.any(
-        ray_hit & pillars.active[None, :] & ((pillars.pos[:, 2] + pillars.height)[None, :] > f.pos[:, None, 2]), axis=-1
+        ray_hit & pillars.active & ~_passes_own_pillar(f.cast_ability, jnp.arange(MAX_FIGHTERS), f, pillars)
+        & ((pillars.pos[:, 2] + pillars.height)[None, :] > f.pos[:, None, 2]), axis=-1
     )
     aimed_offensive = jnp.any(f.cast_ability[:, None] == jnp.array(
         [VERB_PRIMARY, VERB_FIRE_1, VERB_FIRE_2, VERB_WATER_1, VERB_WATER_2, VERB_EARTH_1, VERB_AIR_1, VERB_AIR_3], dtype=jnp.uint8), axis=-1)
@@ -1061,7 +1093,7 @@ def _step_jit(
     # Phase 3: Movement, Dash Barge, Vertical Physics & Collisions
     # ------------------------------------------------------------------
     slow_mult = jnp.where(f.chilled_ticks > 0, 0.55, 1.0)
-    guard_mult = jnp.where(f.guard_ticks > 0, 0.35, 1.0)
+    guard_mult = jnp.where(f.guard_ticks > 0, 0.55, 1.0)
     walk_vel = MOVE_VECS[move] * (BASE_MOVE_SPEED * slow_mult * guard_mult)[:, None]
 
     damped_kb = f.vel[:, :2] * 0.72
@@ -1150,48 +1182,14 @@ def _step_jit(
         projectiles.radius[:, None],
         2.0 * projectiles.radius[:, None],
     )
-    valid_pp = projectiles.active[:, None] & pillars.active[None, :] & hit_pp
+    pass_own = _passes_own_pillar(projectiles.ability_id, projectiles.owner_id, f, pillars)
+    valid_pp = projectiles.active[:, None] & pillars.active & hit_pp & ~pass_own
     any_pp = jnp.any(valid_pp, axis=1)
     t_pp_masked = jnp.where(valid_pp, t_pp, 2.0)
     first_pillar = jnp.argmin(t_pp_masked, axis=1)
 
-    hit_dyn_pillar = any_pp & (~pillars.is_static[first_pillar])
-    fire_melts = hit_dyn_pillar & (projectiles.element_id == ELEM_FIRE)
-
-    def melt_pillar_body(pl_idx, carry):
-        pl_c, z_c, ev_c, rx_c = carry
-        melts_this = fire_melts & (first_pillar == pl_idx)
-        any_m = jnp.any(melts_this)
-        p_idx = jnp.argmax(melts_this)
-        src_m = jnp.clip(projectiles.owner_id[p_idx], 0, 3)
-        return trigger_pillar_magma_fracture(
-            pillars=pl_c, zones=z_c, events=ev_c,
-            pillar_idx=pl_idx, cond=any_m,
-            src_id=src_m, src_team=projectiles.team[p_idx],
-            ability_id=projectiles.ability_id[p_idx],
-            power_scale=f.power_scale[src_m], reactions_count=rx_c,
-            record_events=record_events,
-        )
-
-    pillars, zones, events, reactions_count = jax.lax.fori_loop(
-        STATIC_PILLAR_COUNT, MAX_PILLARS, melt_pillar_body, (pillars, zones, events, reactions_count)
-    )
-    non_fire_dmg = jnp.where(hit_dyn_pillar & (~fire_melts), projectiles.damage, 0.0)
-    pillar_dmg_sum = jnp.zeros((MAX_PILLARS,), dtype=jnp.float32).at[first_pillar].add(non_fire_dmg)
-    new_pl_hp = jnp.where(pillars.is_static, pillars.hp, jnp.maximum(0.0, pillars.hp - pillar_dmg_sum))
-    broken_pl = pillars.active & (~pillars.is_static) & (new_pl_hp <= 0.0)
-    pillars = pillars._replace(hp=new_pl_hp, active=pillars.active & (~broken_pl))
-    events = jax.lax.fori_loop(
-        STATIC_PILLAR_COUNT,
-        MAX_PILLARS,
-        lambda pl_idx, ev: append_event(
-            ev, broken_pl[pl_idx], EVENT_PILLAR_BREAK, -1, -1, 0, 0, 0.0, pillars.pos[pl_idx],
-            record_events=record_events,
-        ),
-        events,
-    )
-
     t_pillar_stop = jnp.where(any_pp, jnp.min(t_pp_masked, axis=1), 1.0)
+    incoming_team = projectiles.team
 
     hit_pf, t_pf = swept_segment_cylinder_3d(
         p_old[:, None, :],
@@ -1215,90 +1213,123 @@ def _step_jit(
         & (t_pf <= t_pillar_stop[:, None] + 1e-4)
     )
 
-    def proj_hit_body(j, carry):
-        f_c, p_c, z_c, ev_c, dd_c, hc_c, rx_c = carry
-        # Process up to 4 simultaneous projectile hits on fighter j in one tick (prevents multi-proj tunneling)
-        def multi_hit_pass(_pass_idx, inner_carry):
-            f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i, rem_hits = inner_carry
-            any_hit_j = jnp.any(rem_hits)
-            p_idx = jnp.argmax(rem_hits)
-            rem_hits = rem_hits.at[p_idx].set(False)
-            p_vel_xy = p_i.vel[p_idx, :2]
-            p_owner = jnp.clip(p_i.owner_id[p_idx], 0, 3)
+    def projectile_contact(carry):
+        f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i, times = carry
+        contact = jnp.argmin(times)
+        p_idx, j = contact // MAX_FIGHTERS, contact % MAX_FIGHTERS
+        p_vel_xy = p_i.vel[p_idx, :2]
+        p_owner = jnp.clip(p_i.owner_id[p_idx], 0, 3)
 
-            dst_aim_vec = jnp.array([jnp.cos(f_i.aim[j]), jnp.sin(f_i.aim[j])], dtype=jnp.float32)
-            to_proj = safe_normalize(-p_vel_xy)
-            in_parry_arc = core.guard_omnidirectional[j] | (jnp.sum(dst_aim_vec * to_proj) >= 0.5)
-            is_parry = (
-                any_hit_j
-                & (f_i.guard_ticks[j] > 0)
-                & (f_i.guard_elapsed[j] < AIR_PARRY_WINDOW_TICKS)
-                & core.guard_can_parry[j]
-                & in_parry_arc
-            )
-
-            spd = safe_norm(p_vel_xy)
-            deflected_vxy = dst_aim_vec * (spd * 1.15)
-            p_i = p_i._replace(
-                vel=p_i.vel.at[p_idx, :2].set(jnp.where(is_parry, deflected_vxy, p_i.vel[p_idx, :2])),
-                owner_id=p_i.owner_id.at[p_idx].set(jnp.where(is_parry, j.astype(jnp.int8), p_i.owner_id[p_idx])),
-                team=p_i.team.at[p_idx].set(jnp.where(is_parry, f_i.team[j], p_i.team[p_idx])),
-                hit_bitmask=p_i.hit_bitmask.at[p_idx].set(jnp.where(is_parry, jnp.uint8(0), p_i.hit_bitmask[p_idx])),
-                flags=p_i.flags.at[p_idx].set(
-                    jnp.where(is_parry, (p_i.flags[p_idx] | jnp.uint8(PROJ_FLAG_REFLECTED)).astype(jnp.uint8), p_i.flags[p_idx])
-                ),
-            )
-            ev_i = append_event(
-                ev_i, is_parry, EVENT_GUARD_BLOCK, j, p_owner, p_i.ability_id[p_idx], 0,
-                p_i.damage[p_idx], f_i.pos[j],
-                record_events=record_events,
-            )
-
-            do_dmg_j = any_hit_j & (~is_parry)
-            p_flags = p_i.flags[p_idx]
-            f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i = _apply_direct_hit(
-                f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i,
-                hit_cond=do_dmg_j, src_id=p_owner, dst_id=j,
-                base_damage=p_i.damage[p_idx], knockback_dir=p_vel_xy,
-                knockback_mag=p_i.knockback[p_idx], knock_up_vz=jnp.float32(0.0),
-                elem_id=p_i.element_id[p_idx], ability_id=p_i.ability_id[p_idx],
-                guard_cracker=(p_flags & PROJ_FLAG_GUARD_CRACKER) != 0,
-                apply_ignite=(p_flags & PROJ_FLAG_APPLY_IGNITE) != 0,
-                apply_wet=(p_flags & PROJ_FLAG_APPLY_WET) != 0,
-                apply_chill=(p_flags & PROJ_FLAG_APPLY_CHILL) != 0,
-                core_params=core,
-                record_events=record_events,
-            )
-            e_gain = jnp.where(
-                do_dmg_j & ((p_flags & PROJ_FLAG_ENERGY_ON_HIT) != 0),
-                core.primary_energy_gain[p_owner],
-                0.0,
-            )
-            f_i = f_i._replace(
-                energy=f_i.energy.at[p_owner].set(jnp.minimum(MAX_ENERGY, f_i.energy[p_owner] + e_gain))
-            )
-            is_pierce = (p_flags & PROJ_FLAG_PIERCING) != 0
-            bit_mask_j = (jnp.uint8(1) << j.astype(jnp.uint8)).astype(jnp.uint8)
-            p_i = p_i._replace(
-                hit_bitmask=p_i.hit_bitmask.at[p_idx].set(
-                    jnp.where(do_dmg_j, (p_i.hit_bitmask[p_idx] | bit_mask_j).astype(jnp.uint8), p_i.hit_bitmask[p_idx])
-                ),
-                active=p_i.active.at[p_idx].set(
-                    jnp.where(do_dmg_j & (~is_pierce), False, p_i.active[p_idx])
-                ),
-            )
-            return f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i, rem_hits
-
-        f_c, p_c, z_c, ev_c, dd_c, hc_c, rx_c, _ = jax.lax.fori_loop(
-            0, 4, multi_hit_pass, (f_c, p_c, z_c, ev_c, dd_c, hc_c, rx_c, valid_pf[:, j])
+        dst_aim_vec = jnp.array([jnp.cos(f_i.aim[j]), jnp.sin(f_i.aim[j])], dtype=jnp.float32)
+        in_parry_arc = _in_guard_arc(dst_aim_vec, safe_normalize(p_vel_xy), core.guard_omnidirectional[j])
+        is_parry = (
+            (f_i.guard_ticks[j] > 0)
+            & (f_i.guard_elapsed[j] < AIR_PARRY_WINDOW_TICKS)
+            & core.guard_can_parry[j]
+            & in_parry_arc
         )
-        return f_c, p_c, z_c, ev_c, dd_c, hc_c, rx_c
 
-    f, projectiles, zones, events, damage_dealt, hit_confirm_count, reactions_count = jax.lax.fori_loop(
-        0, MAX_FIGHTERS, proj_hit_body, (f, projectiles, zones, events, damage_dealt, hit_confirm_count, reactions_count)
+        spd = safe_norm(p_vel_xy)
+        deflected_vxy = dst_aim_vec * (spd * 1.15)
+        contact_pos = p_old[p_idx] + t_pf[p_idx, j] * (p_new[p_idx] - p_old[p_idx])
+        p_i = p_i._replace(
+            pos=p_i.pos.at[p_idx].set(jnp.where(is_parry, contact_pos, p_i.pos[p_idx])),
+            vel=p_i.vel.at[p_idx, :2].set(jnp.where(is_parry, deflected_vxy, p_i.vel[p_idx, :2])),
+            owner_id=p_i.owner_id.at[p_idx].set(jnp.where(is_parry, j.astype(jnp.int8), p_i.owner_id[p_idx])),
+            team=p_i.team.at[p_idx].set(jnp.where(is_parry, f_i.team[j], p_i.team[p_idx])),
+            hit_bitmask=p_i.hit_bitmask.at[p_idx].set(jnp.where(is_parry, jnp.uint8(0), p_i.hit_bitmask[p_idx])),
+            flags=p_i.flags.at[p_idx].set(
+                jnp.where(is_parry, (p_i.flags[p_idx] | jnp.uint8(PROJ_FLAG_REFLECTED)).astype(jnp.uint8), p_i.flags[p_idx])
+            ),
+        )
+        do_dmg_j = ~is_parry
+        p_flags = p_i.flags[p_idx]
+        confirms_before = hc_i[p_owner]
+        f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i = _apply_direct_hit(
+            f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i,
+            hit_cond=do_dmg_j, src_id=p_owner, dst_id=j,
+            base_damage=p_i.damage[p_idx], knockback_dir=p_vel_xy,
+            knockback_mag=p_i.knockback[p_idx], knock_up_vz=jnp.float32(0.0),
+            elem_id=p_i.element_id[p_idx], ability_id=p_i.ability_id[p_idx],
+            guard_cracker=(p_flags & PROJ_FLAG_GUARD_CRACKER) != 0,
+            apply_ignite=(p_flags & PROJ_FLAG_APPLY_IGNITE) != 0,
+            apply_wet=(p_flags & PROJ_FLAG_APPLY_WET) != 0,
+            apply_chill=(p_flags & PROJ_FLAG_APPLY_CHILL) != 0,
+            core_params=core,
+            record_events=record_events,
+            parried=is_parry,
+        )
+        heal = (
+            (hc_i[p_owner] > confirms_before) & (p_i.ability_id[p_idx] == VERB_WATER_2)
+            & ((p_flags & PROJ_FLAG_REFLECTED) == 0) & ((p_i.hit_bitmask[p_idx] & WAVE_HEAL_SPENT) == 0)
+            & f_i.active[p_owner] & f_i.alive[p_owner] & (f_i.hp[p_owner] > 0.0)
+        )
+        near_caster = jnp.sum((f_i.pos[:, :2] - f_i.pos[p_owner, :2])**2, axis=-1) <= 4.5**2
+        recipients = near_caster & f_i.active & f_i.alive & (f_i.hp > 0.0) & (f_i.team == f_i.team[p_owner])
+        heal_hp = jnp.minimum(f_i.max_hp, f_i.hp + (8.0 / 13.0) * p_i.damage[p_idx])
+        e_gain = jnp.where(
+            do_dmg_j & ((p_flags & PROJ_FLAG_ENERGY_ON_HIT) != 0),
+            core.primary_energy_gain[p_owner],
+            0.0,
+        )
+        f_i = f_i._replace(
+            energy=f_i.energy.at[p_owner].set(jnp.minimum(MAX_ENERGY, f_i.energy[p_owner] + e_gain)),
+            hp=jnp.where(heal & recipients, heal_hp, f_i.hp),
+        )
+        is_pierce = (p_flags & PROJ_FLAG_PIERCING) != 0
+        bit_mask_j = (jnp.uint8(1) << j.astype(jnp.uint8)).astype(jnp.uint8)
+        hit_bits = jnp.where(do_dmg_j, bit_mask_j, jnp.uint8(0)) | jnp.where(heal, jnp.uint8(WAVE_HEAL_SPENT), jnp.uint8(0))
+        p_i = p_i._replace(
+            hit_bitmask=p_i.hit_bitmask.at[p_idx].set(p_i.hit_bitmask[p_idx] | hit_bits),
+            active=p_i.active.at[p_idx].set(
+                jnp.where(do_dmg_j & (~is_pierce), False, p_i.active[p_idx])
+            ),
+        )
+        times = times.at[p_idx, j].set(jnp.inf)
+        times = times.at[p_idx].set(jnp.where(is_parry | ~is_pierce, jnp.inf, times[p_idx]))
+        times = jnp.where(f_i.hp > 0.0, times, jnp.inf)
+        return f_i, p_i, z_i, ev_i, dd_i, hc_i, rx_i, times
+
+    # Each iteration removes at least one of the fixed 32 x 4 swept contacts.
+    contact_times = jnp.where(valid_pf & (f.hp > 0.0), t_pf, jnp.inf)
+    f, projectiles, zones, events, damage_dealt, hit_confirm_count, reactions_count, _ = jax.lax.while_loop(
+        lambda carry: jnp.any(jnp.isfinite(carry[-1])), projectile_contact,
+        (f, projectiles, zones, events, damage_dealt, hit_confirm_count, reactions_count, contact_times),
+    )
+
+    any_pp = any_pp & projectiles.active & (projectiles.team == incoming_team)
+
+    def pillar_impact(pl_idx, carry):
+        pl, z, ev, rx = carry
+        hits = any_pp & (first_pillar == pl_idx)
+        fire = hits & (projectiles.element_id == ELEM_FIRE)
+        friendly_fireball = fire & (projectiles.team == pl.owner_team[pl_idx]) & (projectiles.ability_id == VERB_FIRE_1)
+        hp = jnp.maximum(0.0, pl.hp[pl_idx] - jnp.sum(jnp.where(hits, projectiles.damage, 0.0)))
+        lethal = jnp.any(hits) & (hp <= 0.0)
+        instant_melt = jnp.any(friendly_fireball)
+        melt = instant_melt | (lethal & jnp.any(fire))
+        source_hits = jnp.where(instant_melt, friendly_fireball, jnp.where(melt, fire, hits))
+        p_idx = jnp.argmax(source_hits)
+        src = projectiles.owner_id[p_idx]
+        ability = projectiles.ability_id[p_idx]
+        pl, z, ev, rx = trigger_pillar_magma_fracture(
+            pl, z, ev, pl_idx, melt, src, projectiles.team[p_idx], ability, f.power_scale[src], rx,
+            record_events=record_events,
+        )
+        pl = pl._replace(
+            hp=pl.hp.at[pl_idx].set(jnp.where(melt, 0.0, hp)),
+            active=pl.active.at[pl_idx].set(pl.active[pl_idx] & ~lethal),
+        )
+        ev = append_event(ev, lethal & ~melt, EVENT_PILLAR_BREAK, src, -1, ability, 0, 0.0,
+                          pl.pos[pl_idx], record_events=record_events)
+        return pl, z, ev, rx
+
+    pillars, zones, events, reactions_count = jax.lax.fori_loop(
+        STATIC_PILLAR_COUNT, MAX_PILLARS, pillar_impact, (pillars, zones, events, reactions_count)
     )
 
     p_ttl_next = (projectiles.ttl - 1).astype(jnp.int16)
+    p_new = jnp.where((projectiles.team == incoming_team)[:, None], p_new, projectiles.pos)
     p_out = is_outside_octagon(p_new[:, :2], margin=0.0, arena_radius=config.arena_radius)
     p_alive_next = projectiles.active & (~any_pp) & (p_ttl_next > 0) & (~p_out)
     projectiles = projectiles._replace(
@@ -1332,12 +1363,13 @@ def _step_jit(
         det_team = z_c.owner_team[z_idx]
         det_pwr = z_c.power[z_idx]
         det_rad = z_c.radius[z_idx]
+        blocked_by_pillar = _pillar_blocks_burst(det_pos, f_c.pos, pillars)
 
         def inferno_target_body(j, t_carry):
             f_t, p_t, z_t, ev_t, dd_t, hc_t, rx_t = t_carry
             d_vec = f_t.pos[j, :2] - det_pos[:2]
             dist = safe_norm(d_vec)
-            hit_inf = is_det & (f_t.team[j] != det_team) & (dist <= det_rad) & (f_t.pos[j, 2] >= det_pos[2] - 0.5) & (f_t.pos[j, 2] <= det_pos[2] + z_c.height[z_idx] + 0.5)
+            hit_inf = is_det & ~blocked_by_pillar[j] & (f_t.team[j] != det_team) & (dist <= det_rad) & (f_t.pos[j, 2] >= det_pos[2] - 0.5) & (f_t.pos[j, 2] <= det_pos[2] + z_c.height[z_idx] + 0.5)
             return _apply_direct_hit(
                 f_t, p_t, z_t, ev_t, dd_t, hc_t, rx_t,
                 hit_cond=hit_inf, src_id=det_src, dst_id=j,
@@ -1402,7 +1434,7 @@ def _step_jit(
 
     in_vortex = enemy_zone & (zones.kind[None, :] == ZONE_VORTEX)
     pull_dir = -safe_normalize(zf_diff, axis=-1)
-    vortex_pull = jnp.sum(jnp.where(in_vortex[:, :, None], pull_dir * 4.5 * dt, 0.0), axis=1)
+    vortex_pull = jnp.sum(jnp.where(in_vortex[:, :, None], pull_dir * 45.0 * dt, 0.0), axis=1)
 
     f = f._replace(
         hp=jnp.maximum(0.0, f.hp - zone_dot),
@@ -1619,6 +1651,7 @@ def _step_jit(
     )
     rewards = (
         hp_rew
+        - 0.5 * actual_storm_dmg / jnp.maximum(f.max_hp, 1.0)
         + engage_rew
         + hit_confirm_count.astype(jnp.float32) * config.reward_hit_confirm
         - blind_cast.astype(jnp.float32) * config.reward_blind_cast_penalty

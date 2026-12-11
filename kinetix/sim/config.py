@@ -227,15 +227,15 @@ def compute_loadout_stats(
     Spec Section 2.1:
       competitive (0):
         1 elem -> (1.00, 100.0, 12.0)
-        2 elem -> (0.86, 100.0, 12.0)
-        3 elem -> (0.78, 100.0, 12.0)
-        4 elem -> (0.72, 100.0, 12.0)
+        2 elem -> (0.88, 100.0, 12.0)
+        3 elem -> (0.82, 100.0, 12.0)
+        4 elem -> (0.78, 100.0, 12.0)
       unbound_avatar (1):
         1..3 elem -> same as competitive
         4 elem -> (1.00, 145.0, 16.0)
     """
     n_elem = jnp.clip(jnp.sum(element_mask.astype(jnp.int32), axis=-1), 1, 4)
-    comp_power_table = jnp.array([1.00, 0.86, 0.78, 0.72], dtype=jnp.float32)
+    comp_power_table = jnp.array([1.00, 0.88, 0.82, 0.78], dtype=jnp.float32)
     power_scale = comp_power_table[n_elem - 1]
     max_hp = jnp.full_like(power_scale, 100.0)
     energy_regen = jnp.full_like(power_scale, 12.0)

@@ -750,8 +750,10 @@ def evaluate_actions(
     logits: PolicyLogits,
     mask: ActionMask,
     action: Action,
+    *,
+    move_entropy_weight: float = 1.0,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Evaluate log-prob and entropy while gating unused aim and range dimensions."""
+    """Evaluate joint log-prob and gated entropy, optionally weighting move entropy only."""
     move_lp, move_ent = _head_log_prob_and_entropy(logits.move, mask.move, action.move)
     aim_lp, aim_ent = _head_log_prob_and_entropy(logits.aim, mask.aim, action.aim)
     verb_lp, verb_ent = _head_log_prob_and_entropy(logits.verb, mask.verb, action.verb)
@@ -770,7 +772,9 @@ def evaluate_actions(
     p_ground = jnp.sum(masked_probs_verb * VERB_IS_GROUND_TARGETED.astype(jnp.float32), axis=-1)
 
     total_lp = (move_lp + aim_lp + verb_lp + rt_lp).astype(jnp.float32)
-    total_ent = (move_ent + aim_ent + verb_ent + p_ground * rt_ent).astype(jnp.float32)
+    total_ent = (
+        jnp.float32(move_entropy_weight) * move_ent + aim_ent + verb_ent + p_ground * rt_ent
+    ).astype(jnp.float32)
     return total_lp, total_ent
 
 

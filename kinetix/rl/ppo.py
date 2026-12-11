@@ -47,6 +47,7 @@ class PPOConfig:
     vf_clip_eps: float = 0.2
     vf_coef: float = 0.5
     ent_coef: float = 0.01
+    move_entropy_weight: float = 0.35
     max_grad_norm: float = 0.5
     learning_rate: float = 3e-4
     lr_decay_steps: int = 0
@@ -255,7 +256,10 @@ def _ppo_minibatch_loss(
         action_verb=packed_act.verb,
         method=EntityAttentionActor.forward_sequence,
     )
-    new_log_probs, entropies = evaluate_actions(a_out.logits, packed_amask, packed_act)
+    new_log_probs, entropies = evaluate_actions(
+        a_out.logits, packed_amask, packed_act,
+        move_entropy_weight=ppo_config.move_entropy_weight,
+    )
 
     mask_f = packed_mask.astype(jnp.float32)  # (T, M, S)
     local_count = jnp.sum(mask_f)

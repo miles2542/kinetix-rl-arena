@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import jax
@@ -330,7 +331,10 @@ def _unpacked_4slot_ppo_loss(
         obs_t, cstate_t, amask_t, act_t, prev_done_t = t_slice
         prev_done_f = jnp.broadcast_to(prev_done_t[:, None], (mb_size, 4))
         a_out = actor.apply(params.actor, obs_t, a_carry, prev_done_f, action_verb=act_t.verb)
-        new_lp, ent = evaluate_actions(a_out.logits, amask_t, act_t)
+        new_lp, ent = evaluate_actions(
+            a_out.logits, amask_t, act_t,
+            move_entropy_weight=ppo_config.move_entropy_weight,
+        )
         new_val, new_c_carry = critic.apply(params.critic, cstate_t, c_carry, prev_done_t)
         return (a_out.carry, new_c_carry), (new_lp, ent, new_val)
 
@@ -476,7 +480,29 @@ def test_ppo_packed_forward_sequence_matches_unpacked_4slot(
     for k in ("total_loss", "policy_loss", "value_loss", "entropy"):
         assert np.isclose(float(m_packed[k]), float(m_ref[k]), atol=1e-5), f"Mismatch on {k}"
     for g_p, g_r in zip(jax.tree.leaves(grads_packed), jax.tree.leaves(grads_ref), strict=True):
+        assert np.all(np.isfinite(g_p))
         assert np.allclose(np.asarray(g_p), np.asarray(g_r), atol=1e-5)
+
+    assert ppo_cfg.move_entropy_weight == 0.35
+    loss_full_entropy, m_full_entropy = _ppo_minibatch_loss(
+        params,
+        batch.transitions,
+        batch.init_actor_carry,
+        batch.init_critic_carry,
+        fighter_adv,
+        team_returns,
+        net_config=TINY_NET,
+        ppo_config=replace(ppo_cfg, move_entropy_weight=1.0),
+        slots_per_team=slots_per_team,
+    )
+    for key in ("policy_loss", "value_loss", "approx_kl", "clip_frac"):
+        np.testing.assert_array_equal(m_packed[key], m_full_entropy[key])
+    assert float(m_packed["entropy"]) < float(m_full_entropy["entropy"])
+    np.testing.assert_allclose(
+        loss_packed - loss_full_entropy,
+        ppo_cfg.ent_coef * (m_full_entropy["entropy"] - m_packed["entropy"]),
+        atol=1e-6,
+    )
 
 
 def test_bc_warmstart_actor_reduces_loss_and_stays_finite() -> None:

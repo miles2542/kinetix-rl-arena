@@ -67,6 +67,48 @@ def test_aim_probability_and_entropy_gating(verb, tier, aimed):
     np.testing.assert_allclose(ent - base_ent, expected, atol=1e-6)
 
 
+@pytest.mark.parametrize("weight", [0.0, 0.35, 1.0])
+def test_move_entropy_weight_preserves_joint_log_prob_and_other_heads(weight):
+    logits = PolicyLogits(*(
+        jnp.stack([jnp.linspace(-1.0, 1.0, n), jnp.linspace(0.5, -0.5, n)])
+        for n in (NUM_MOVE, NUM_AIM, NUM_VERBS, NUM_RANGE_TIERS)
+    ))
+    mask = ActionMask(*(jnp.ones_like(x, dtype=jnp.bool_) for x in logits))
+    # Include a masked move and a degenerate move head alongside the full other heads.
+    mask = mask._replace(move=mask.move.at[0, -1].set(False).at[1, 1:].set(False))
+    action = Action(jnp.array([1, 0]), jnp.array([5, 10]),
+                    jnp.array([VERB_FIRE_1, VERB_EARTH_2]), jnp.array([2, 2]))
+    base_lp, base_ent = evaluate_actions(logits, mask, action)
+    lp, ent = evaluate_actions(logits, mask, action, move_entropy_weight=weight)
+    move_probs = np.asarray(masked_probs(logits.move, mask.move))
+    move_ent = -np.sum(move_probs * np.log(np.maximum(move_probs, 1e-30)), axis=-1)
+    np.testing.assert_array_equal(lp, base_lp)
+    np.testing.assert_allclose(ent, base_ent - (1.0 - weight) * move_ent, atol=1e-6)
+    assert lp.dtype == ent.dtype == jnp.float32
+
+    def entropy_loss(pl, w):
+        return jnp.sum(evaluate_actions(pl, mask, action, move_entropy_weight=w)[1])
+
+    base_grad = jax.grad(entropy_loss)(logits, 1.0)
+    grad = jax.grad(entropy_loss)(logits, weight)
+    for head, base_head in zip(grad, base_grad, strict=True):
+        assert jnp.all(jnp.isfinite(head))
+        assert jnp.any(base_head[0] != 0.0)
+    np.testing.assert_allclose(grad.move, weight * base_grad.move, atol=1e-7)
+    np.testing.assert_array_equal(grad.move[1], jnp.zeros(NUM_MOVE))
+    for head in ("aim", "verb", "range_tier"):
+        np.testing.assert_array_equal(getattr(grad, head), getattr(base_grad, head))
+
+    def log_prob_loss(pl, w):
+        return jnp.sum(evaluate_actions(pl, mask, action, move_entropy_weight=w)[0])
+
+    lp_grad = jax.grad(log_prob_loss)(logits, weight)
+    base_lp_grad = jax.grad(log_prob_loss)(logits, 1.0)
+    for head, base_head in zip(lp_grad, base_lp_grad, strict=True):
+        assert jnp.all(jnp.isfinite(head))
+        np.testing.assert_array_equal(head, base_head)
+
+
 def test_verb_conditioned_aim_sampling_and_idle_bias():
     assert ARCH_VERSION == 3
     params = init_rl_params(jax.random.PRNGKey(901), COMPACT_CFG)

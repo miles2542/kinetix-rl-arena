@@ -128,7 +128,8 @@ def test_hp_fraction_reward_is_zero_sum_and_excludes_storm():
     storm_cfg = cfg._replace(storm_start_tick=jnp.int32(0), storm_start_radius=jnp.float32(5.0), storm_end_radius=jnp.float32(5.0))
     result_storm, storm_reward, _, _ = step(state, _act(), storm_cfg)
     assert float(result_storm.fighters.hp[2]) < float(result.fighters.hp[2])
-    np.testing.assert_allclose(storm_reward, reward, atol=1e-7)
+    storm_loss = (result.fighters.hp - result_storm.fighters.hp) / result.fighters.max_hp
+    np.testing.assert_allclose(storm_reward, reward - 0.5 * storm_loss, atol=1e-7)
 
 
 def test_draw_penalty_and_primary_miss_energy_cost():
@@ -249,7 +250,7 @@ def _has_reaction(info, rx_id: int) -> bool:
 
 
 def test_all_15_loadouts_and_dual_balance_modes():
-    comp_expected = {1: (1.00, 100.0, 12.0), 2: (0.86, 100.0, 12.0), 3: (0.78, 100.0, 12.0), 4: (0.72, 100.0, 12.0)}
+    comp_expected = {1: (1.00, 100.0, 12.0), 2: (0.88, 100.0, 12.0), 3: (0.82, 100.0, 12.0), 4: (0.78, 100.0, 12.0)}
     for m in range(1, 16):
         b4 = mask_int_to_bool4(m)
         n = int(jnp.sum(b4))
@@ -269,8 +270,8 @@ def test_all_15_loadouts_and_dual_balance_modes():
             assert abs(float(er_u) - 16.0) < 1e-5
 
         core = compute_core_verb_params(b4)
-        assert float(core.dash_distance) >= 2.7 - 1e-5
-        assert float(core.guard_block_frac) >= 0.70 - 1e-5
+        assert float(core.dash_distance) >= 3.2 - 1e-5
+        assert float(core.guard_block_frac) >= 0.95 - 1e-5
 
 
 def test_element_flavored_dashes_and_guards():
@@ -340,7 +341,7 @@ def test_reactive_feint_cancel():
     state, _, _, info = step(state, _act(v0=VERB_GUARD_OR_CANCEL), cfg)
     assert bool(info.feint_cancels[0])
     assert int(state.fighters.cast_ability[0]) == 0
-    assert int(state.fighters.recovery_ticks[0]) == 2
+    assert int(state.fighters.recovery_ticks[0]) == 1
     assert float(state.fighters.energy[0]) > energy_before + 14.0  # ~15 energy refunded + regen
     assert int(state.fighters.cooldowns[0, VERB_FIRE_3]) <= cd_before // 2
     assert bool(np.any(np.asarray(info.events.valid) & (np.asarray(info.events.event_type) == EVENT_FEINT_CANCEL)))
@@ -386,10 +387,10 @@ def test_all_6_cross_element_reactions():
     assert _has_reaction(info, REACTION_STEAM_VEIL)
     assert bool(jnp.any(s.zones.active & (s.zones.kind == ZONE_STEAM)))
 
-    # 2. MAGMA_FRACTURE (Fire projectile hitting dynamic Earthen Pillar -> melts into MOLTEN zone)
+    # 2. MAGMA_FRACTURE (friendly Fireball melts a dynamic Earthen Pillar)
     s = reset(jax.random.PRNGKey(2), make_element_masks_1v1(0x01, 0x04), config=cfg)
     s = s._replace(
-        pillars=spawn_dynamic_pillar(s.pillars, jnp.bool_(True), jnp.array([0.0, 0.0]), jnp.int8(2), jnp.int8(1)),
+        pillars=spawn_dynamic_pillar(s.pillars, jnp.bool_(True), jnp.array([0.0, 0.0]), jnp.int8(0), jnp.int8(0)),
         projectiles=spawn_projectile(
             s.projectiles, jnp.bool_(True), jnp.array([-1.5, 0.0, 0.5]), jnp.array([30.0, 0.0, 0.0]),
             jnp.float32(0.45), jnp.int8(0), jnp.int8(0), jnp.uint8(ELEM_FIRE), jnp.uint8(VERB_FIRE_1),
@@ -592,3 +593,286 @@ def test_burn_dot_and_zone_damage_credit_attacker():
     assert int(s_zone_next.fighters.ignited_src[2]) == 0
     assert np.isclose(float(info_zone.damage_dealt[0]), dmg_zone, atol=1e-5)
     assert float(r_zone[0]) > 0.0
+
+
+def _combat_state(m0, m2, positions, *, team_game=False):
+    active = jnp.array([True, team_game, True, team_game])
+    state = reset(jax.random.PRNGKey(101), make_element_masks_2v2(m0, 4, m2, 1), active)
+    return state._replace(fighters=state.fighters._replace(pos=jnp.asarray(positions, dtype=jnp.float32)))
+
+
+def _cast(state, verb, ticks, tier=1, aim=16):
+    for tick in range(ticks):
+        action = _act(v0=verb, t0=tier, a0=aim) if tick == 0 else _act()
+        state, reward, _, info = step(state, action)
+    return state, reward, info
+
+
+def _shot(state, pos, vel, *, owner=0, ability=VERB_FIRE_1, element=ELEM_FIRE, damage=16, flags=0):
+    return state._replace(projectiles=spawn_projectile(
+        state.projectiles, True, jnp.asarray(pos, dtype=jnp.float32), jnp.asarray(vel, dtype=jnp.float32),
+        0.3, owner, state.fighters.team[owner], element, ability, damage, 0.0, 15, flags,
+    ))
+
+
+def test_macro_feint_allows_next_decision_and_guard_latches_initial_facing():
+    from kinetix.rl.rollout import step_macro
+
+    cfg = default_config()
+    state = reset(jax.random.PRNGKey(4), make_element_masks_1v1(1, 2))
+    state, *_ = step_macro(state, _act(v0=VERB_FIRE_3), cfg)
+    assert int(state.fighters.cast_timer[0]) == 2
+    state, *_ = step_macro(state, _act(v0=VERB_GUARD_OR_CANCEL), cfg)
+    assert int(state.fighters.cast_ability[0]) == 0
+    assert bool(get_action_mask(state).verb[0, VERB_GUARD_OR_CANCEL])
+    state, *_ = step_macro(state, _act(v0=VERB_GUARD_OR_CANCEL, a0=28), cfg)
+    assert float(state.fighters.aim[0]) == pytest.approx(np.deg2rad(70))
+    assert int(state.fighters.guard_ticks[0]) == 7
+    assert np.flatnonzero(get_action_mask(state).aim[0]).tolist() == [16]
+    state, *_ = step_macro(state, _act(a0=0), cfg)
+    assert float(state.fighters.aim[0]) == pytest.approx(np.deg2rad(70))
+
+
+@pytest.mark.parametrize('mask,aim,expected_hp,refund', [
+    (2, 28, 64.0, 12), (2, 29, 64.0, 12), (2, 3, 64.0, 12),
+    (2, 30, 40.0, 0), (4, 28, 60.0, 12),
+    (8, 28, 59.5, 12), (15, 0, 60 + 5 * (0.65 + 0.35 / 4) - 0.5, 12),
+])
+def test_guard_arc_and_once_per_activation_bonuses(mask, aim, expected_hp, refund):
+    state = _combat_state(1, mask, [[-4, 0, 0], [0, 6, 0], [0, 0, 0], [0, -6, 0]])
+    f = state.fighters
+    state = state._replace(fighters=f._replace(hp=f.hp.at[2].set(60.0)))
+    shot = dict(pos=[-1, 0, 0.9], vel=[20, 0, 0], damage=10)
+    state = _shot(_shot(state, **shot), **shot)
+    state, *_ = step(state, _act(v2=VERB_GUARD_OR_CANCEL, a2=aim))
+    assert float(state.fighters.hp[2]) == pytest.approx(expected_hp)
+    assert float(state.fighters.energy[2]) == pytest.approx(50 + 0.6 - 4 + refund)
+    assert int(state.fighters.cooldowns[2, VERB_GUARD_OR_CANCEL]) == 28
+    assert int(state.fighters.guard_ticks[2]) == 8
+    assert int(jnp.sum((state.projectiles.flags & PROJ_FLAG_REFLECTED) != 0)) == int(mask in (8, 15))
+
+
+@pytest.mark.parametrize('mode', ['whiff', 'block', 'iframe', 'reflect', 'two_exposed', 'block_then_hit'])
+def test_tidal_surge_heal_requires_first_exposed_enemy(mode):
+    state = _combat_state(2, 8 if mode == 'reflect' else 4,
+                          [[-4, 0, 0], [-4, 3, 0], [0, 0, 0], [2.5, 0, 0]], team_game=True)
+    f = state.fighters
+    if mode not in ('two_exposed', 'block_then_hit'):
+        f = f._replace(pos=f.pos.at[3, 1].set(6))
+    hp = f.hp.at[:2].set(50).at[2].set(60)
+    state = state._replace(fighters=f._replace(hp=hp, empowered_ticks=f.empowered_ticks.at[0].set(20)))
+    state, _, _ = _cast(state, VERB_WATER_2, 4, aim=0 if mode == 'whiff' else 16)
+    np.testing.assert_array_equal(state.fighters.hp[:2], [50, 50])
+    stored_damage = float(state.projectiles.damage[0])
+    assert stored_damage > 13
+    if mode == 'iframe':
+        f = state.fighters
+        state = state._replace(fighters=f._replace(iframe_ticks=f.iframe_ticks.at[2].set(20)))
+    for tick in range(14):
+        shield = tick == 0 and mode in ('block', 'reflect', 'block_then_hit')
+        state, *_ = step(state, _act(v2=VERB_GUARD_OR_CANCEL if shield else VERB_IDLE))
+    hit = mode in ('two_exposed', 'block_then_hit')
+    expected_heal = 8 / 13 * stored_damage if hit else 0.0
+    assert float(state.fighters.hp[1]) == pytest.approx(50 + expected_heal)
+    # A reflected wave returns along the cast line and can damage its original caster.
+    if mode == 'reflect':
+        assert int(state.projectiles.flags[0]) & PROJ_FLAG_REFLECTED
+        assert float(state.fighters.hp[0]) == pytest.approx(50 - stored_damage)
+        assert float(state.fighters.hp[2]) == 60.0
+    else:
+        assert float(state.fighters.hp[0]) == pytest.approx(50 + expected_heal)
+    assert bool(int(state.projectiles.hit_bitmask[0]) & 16) == hit
+    if hit:
+        assert int(state.projectiles.hit_bitmask[0]) & 12 == 12
+        assert float(state.fighters.hp[3]) == pytest.approx(100 - stored_damage)
+
+
+@pytest.mark.parametrize('verb,owner,passes', [
+    (VERB_PRIMARY, 0, True), (VERB_EARTH_1, 0, True), (VERB_FIRE_1, 0, False),
+    (VERB_PRIMARY, 1, False), (VERB_EARTH_1, 2, False),
+])
+def test_earth_pillar_passage_and_blind_cast_share_owner_rule(verb, owner, passes):
+    cfg = default_config()._replace(reward_blind_cast_penalty=jnp.float32(0.2))
+    state = _combat_state(5, 2, [[0, 0, 0], [-4, 5, 0], [7, 0, 0], [9, 5, 0]], team_game=True)
+    state = state._replace(pillars=spawn_dynamic_pillar(state.pillars, True, jnp.array([2, 0]), owner, state.fighters.team[owner]))
+    action = _act(v0=verb)
+    for tick in range(3 if verb != VERB_PRIMARY else 2):
+        state, reward, _, _ = step(state, action if tick == 0 else _act(), cfg)
+    assert not bool(state.fighters.los_mask[0, 2]) or (owner == 0 and verb == VERB_FIRE_1)
+    assert float(reward[0]) == pytest.approx(0.0 if passes else -0.2)
+    assert bool(state.projectiles.active[0]) == passes
+    if passes:
+        assert float(state.pillars.hp[4]) == 45.0
+        for _ in range(8):
+            state, *_ = step(state, _act(), cfg)
+        assert float(state.fighters.hp[2]) < 100.0
+
+
+@pytest.mark.parametrize('finisher', [VERB_FIRE_1, VERB_WATER_1])
+def test_pillar_aggregates_simultaneous_contacts_and_credits_one_break(finisher):
+    from kinetix.sim.config import EVENT_PILLAR_BREAK
+
+    state = reset(jax.random.PRNGKey(42), make_element_masks_1v1(4, 3))
+    state = state._replace(pillars=spawn_dynamic_pillar(state.pillars, True, jnp.zeros(2), 0, 0))
+    shot = dict(pos=[1.5, 0, 0.85], vel=[-20, 0, 0], owner=2, damage=16)
+    state, _, _, info = step(_shot(state, **shot), _act())
+    assert float(state.pillars.hp[4]) == 29.0
+    assert bool(state.pillars.active[4]) and not _has_reaction(info, REACTION_MAGMA_FRACTURE)
+    state = _shot(state, **shot, ability=VERB_WATER_1, element=ELEM_WATER)
+    state = _shot(state, **shot, ability=finisher, element=ELEM_FIRE if finisher == VERB_FIRE_1 else ELEM_WATER)
+    state, _, _, info = step(state, _act())
+    assert not bool(state.pillars.active[4])
+    breaks = np.asarray(info.events.valid & (info.events.event_type == EVENT_PILLAR_BREAK))
+    assert np.asarray(info.events.src)[breaks].tolist() == [2]
+    assert int(jnp.sum(info.reactions_triggered)) == int(finisher == VERB_FIRE_1)
+    assert int(jnp.sum(state.zones.active & (state.zones.kind == ZONE_MOLTEN))) == int(finisher == VERB_FIRE_1)
+
+
+@pytest.mark.parametrize('tier,wall_x,victim_x,spawns,hits', [
+    (1, 2.0, 6.5, False, False), (1, 5.3, 6.7, True, False),
+    (1, 8.0, 6.0, True, True), (0, 4.0, 2.0, True, True),
+])
+def test_inferno_checks_cover_at_release_and_detonation(tier, wall_x, victim_x, spawns, hits):
+    from kinetix.sim.config import ZONE_INFERNO_TELEGRAPH
+
+    state = _combat_state(1, 2, [[0, 0, 0], [0, 8, 0], [victim_x, 0, 0], [0, -8, 0]])
+    state = state._replace(pillars=spawn_dynamic_pillar(state.pillars, True, jnp.array([wall_x, 0]), 2, 1))
+    state, _, _ = _cast(state, VERB_FIRE_3, 7, tier=tier)
+    assert bool(jnp.any(state.zones.active & (state.zones.kind == ZONE_INFERNO_TELEGRAPH))) == spawns
+    assert int(state.fighters.cooldowns[0, VERB_FIRE_3]) == 104
+    assert float(state.fighters.energy[0]) == pytest.approx(50 + 7 * 0.6 - 30)
+    for _ in range(9):
+        state, *_ = step(state, _act())
+    assert (float(state.fighters.hp[2]) < 100) == hits
+
+
+@pytest.mark.parametrize('verb,mask,distance,ticks,damage', [
+    (VERB_EARTH_3, 4, 4.7, 4, 20), (VERB_FIRE_2, 1, 4.9, 3, 22),
+    (VERB_WATER_3, 2, 7.1, 4, 8), (VERB_WATER_3, 2, 7.3, 4, 0),
+    (VERB_AIR_3, 8, 5.0, 3, 12),
+])
+def test_area_release_timing_range_and_damage(verb, mask, distance, ticks, damage):
+    state = _combat_state(mask, 1, [[0, 0, 0], [0, 8, 0], [distance, 0, 0], [0, -8, 0]])
+    state, _, _ = _cast(state, verb, ticks - 1)
+    assert int(state.fighters.cast_ability[0]) == verb and float(state.fighters.hp[2]) == 100.0
+    state, _, _, info = step(state, _act())
+    # Fire sweep also applies one tick of ignite on release.
+    burn = 4.5 * 0.05 if verb == VERB_FIRE_2 else 0
+    assert float(info.damage_dealt[0]) == pytest.approx(damage + burn)
+    assert float(state.fighters.hp[2]) == pytest.approx(100 - damage - burn)
+    if verb == VERB_WATER_3:
+        assert float(state.fighters.vel[2, 2]) == 0
+        assert bool(state.fighters.wet_ticks[2] > 0) == bool(damage)
+        state, *_ = step(state, _act())
+        assert float(state.fighters.hp[2]) == pytest.approx(100 - damage)
+
+
+@pytest.mark.parametrize('verb,startup,speed,ttl', [(VERB_PRIMARY, 2, 19, 12), (VERB_EARTH_1, 3, 22, 18)])
+def test_earth_projectile_release_and_recovery(verb, startup, speed, ttl):
+    state = reset(jax.random.PRNGKey(101), make_element_masks_1v1(4, 1))
+    state, _, _ = _cast(state, verb, startup - 1)
+    assert not bool(jnp.any(state.projectiles.active))
+    state, *_ = step(state, _act())
+    assert bool(state.projectiles.active[0])
+    assert int(state.fighters.recovery_ticks[0]) == 3
+    assert float(state.projectiles.vel[0, 0]) == pytest.approx(speed)
+    assert int(state.projectiles.ttl[0]) == ttl - 1
+
+
+def test_vortex_holds_an_enemy_walking_outward():
+    state = _combat_state(8, 1, [[-4, 0, 0], [-4, 5, 0], [2, 0, 0], [2, 5, 0]])
+    state, _, _ = _cast(state, VERB_AIR_2, 4)
+    start_x = float(state.fighters.pos[2, 0])
+    for _ in range(12):
+        state, *_ = step(state, _act(m2=1))
+    assert 0.0 < float(state.fighters.pos[2, 0]) < start_x
+    assert float(state.fighters.hp[2]) == 100.0
+
+
+def test_fire_guard_pulses_once_across_ticks():
+    state = _combat_state(1, 1, [[-2, 0, 0], [-4, 5, 0], [0, 0, 0], [2, 5, 0]])
+    for tick in range(2):
+        state = _shot(state, [-1, 0, 0.9], [20, 0, 0], damage=10)
+        state, _, _, info = step(state, _act(v2=VERB_GUARD_OR_CANCEL if tick == 0 else VERB_IDLE))
+        burn = 4.5 * 0.05
+        assert float(info.damage_dealt[2]) == pytest.approx(burn + (6 if tick == 0 else 0))
+        assert float(state.fighters.hp[2]) == pytest.approx(100 - (tick + 1) * 0.5)
+
+
+@pytest.mark.parametrize('pillar_y,clear', [(2.7, False), (3.8, True)])
+def test_inferno_sloping_ray_checks_entire_pillar_height(pillar_y, clear):
+    from kinetix.sim.config import ZONE_INFERNO_TELEGRAPH
+
+    state = _combat_state(1, 2, [[0, 8.5, 1.2], [-4, 5, 0], [0, -3, 0], [2, -5, 0]])
+    state = state._replace(pillars=spawn_dynamic_pillar(state.pillars, True, jnp.array([0.0, pillar_y]), 2, 1))
+    state, _, _ = _cast(state, VERB_FIRE_3, 7, tier=2)
+    assert bool(jnp.any(state.zones.active & (state.zones.kind == ZONE_INFERNO_TELEGRAPH))) == clear
+
+
+def test_storm_penalty_only_charges_exposed_fighter_for_remaining_hp():
+    cfg = default_config()._replace(storm_start_tick=0, storm_start_radius=5.0, storm_end_radius=5.0,
+                                    reward_win_bonus=0.0, reward_ko_bonus=0.0)
+    state = _combat_state(1, 2, [[-8, 0, 0], [0, 5, 0], [1, 0, 0], [2, -5, 0]])
+    state = state._replace(fighters=state.fighters._replace(hp=state.fighters.hp.at[0].set(0.05)))
+    result, reward, done, _ = step(state, _act(), cfg)
+    assert bool(done) and not bool(result.fighters.alive[0])
+    np.testing.assert_allclose(reward, [-0.5 * 0.05 / 100.0, 0.0, 0.0, 0.0], atol=1e-8)
+
+
+@pytest.mark.parametrize('owners', [(2, 0), (0, 2)])
+def test_friendly_fireball_owns_nonlethal_melt(owners):
+    from kinetix.sim.config import EVENT_PILLAR_BREAK
+
+    state = reset(jax.random.PRNGKey(114), make_element_masks_1v1(5, 1))
+    state = state._replace(pillars=spawn_dynamic_pillar(state.pillars, True, jnp.zeros(2), 0, 0))
+    for owner in owners:
+        state = _shot(state, [1.5, 0, 0.85], [-20, 0, 0], owner=owner)
+    state, _, _, info = step(state, _act())
+    molten = state.zones.active & (state.zones.kind == ZONE_MOLTEN)
+    breaks = info.events.valid & (info.events.event_type == EVENT_PILLAR_BREAK)
+    assert np.asarray(state.zones.owner_id)[np.asarray(molten)].tolist() == [0]
+    assert np.asarray(info.events.src)[np.asarray(breaks)].tolist() == [0]
+    np.testing.assert_array_equal(info.reactions_triggered, [1, 0, 0, 0])
+
+
+@pytest.mark.parametrize('ally_distance,ally_hp,expected', [(4.49, 60, 68), (4.51, 60, 60), (1.5, 0, 0)])
+def test_tidal_surge_heals_only_nearby_living_allies(ally_distance, ally_hp, expected):
+    state = _combat_state(2, 1, [[-4, 0, 0], [-4, ally_distance, 0], [0, 0, 0], [8, 5, 0]], team_game=True)
+    f = state.fighters
+    state = state._replace(fighters=f._replace(hp=f.hp.at[0].set(97).at[1].set(ally_hp), alive=f.alive.at[1].set(ally_hp > 0)))
+    state, _, _ = _cast(state, VERB_WATER_2, 10)
+    assert float(state.fighters.hp[2]) == pytest.approx(87.0)
+    assert float(state.fighters.hp[0]) == 100.0
+    assert float(state.fighters.hp[1]) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize('shooter', [0, 2])
+@pytest.mark.parametrize('swap_defenders', [False, True])
+@pytest.mark.parametrize('guard_first', [True, False])
+def test_piercing_wave_resolves_contacts_in_flight_order(shooter, swap_defenders, guard_first):
+    from kinetix.sim.config import PROJ_FLAG_PIERCING
+
+    defense = 2 - shooter
+    shield = defense + int(swap_defenders)
+    exposed = defense + int(not swap_defenders)
+    direction = 1 if shooter == 0 else -1
+    near, far = 1.70 * direction, 1.95 * direction
+    masks = [2] * 4
+    masks[shield] = 8
+    state = reset(jax.random.PRNGKey(44), make_element_masks_2v2(*masks), jnp.ones(4, dtype=jnp.bool_))
+    f = state.fighters
+    pos = f.pos.at[shooter].set(jnp.array([-4 * direction, 0, 0])).at[shooter + 1].set(jnp.array([-4 * direction, 3, 0]))
+    pos = pos.at[shield].set(jnp.array([near if guard_first else far, -0.65, 0]))
+    pos = pos.at[exposed].set(jnp.array([far if guard_first else near, 0.65, 0]))
+    f = f._replace(pos=pos, hp=f.hp.at[shooter:shooter + 2].set(50),
+                   guard_ticks=f.guard_ticks.at[shield].set(8),
+                   aim=f.aim.at[shield].set(np.pi if direction == 1 else 0))
+    wave = spawn_projectile(state.projectiles, True, jnp.array([0, 0, 0.9]), jnp.array([14 * direction, 0, 0]),
+                            1.15, shooter, f.team[shooter], ELEM_WATER, VERB_WATER_2, 13, 0, 12, PROJ_FLAG_PIERCING)
+    state, *_ = step(state._replace(fighters=f, projectiles=wave), _act())
+    assert int(state.projectiles.owner_id[0]) == shield
+    assert int(state.projectiles.flags[0]) & PROJ_FLAG_REFLECTED
+    assert float(state.fighters.hp[exposed]) == (100 if guard_first else 87)
+    np.testing.assert_array_equal(state.fighters.hp[shooter:shooter + 2], 50 if guard_first else 58)
+    impact_x = (near if guard_first else far) - direction * np.sqrt((1.15 + 0.55)**2 - 0.65**2)
+    assert float(state.projectiles.pos[0, 0]) == pytest.approx(impact_x, abs=1e-5)
